@@ -267,6 +267,21 @@ pub struct AxElements {
     pub unchanged: Option<bool>,
 }
 
+/// One match of a filtered `ax.query` (`ax.query.filtered`).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AxQueryElement {
+    pub id: u32,
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    pub bounds: [i64; 4],
+    pub states: Vec<String>,
+    pub supported_actions: Vec<String>,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct AxResult {
@@ -278,6 +293,16 @@ pub struct AxResult {
     pub windows: Option<Vec<[i64; 4]>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame: Option<[u32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matches: Option<Vec<AxQueryElement>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_recommended: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

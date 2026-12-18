@@ -23,8 +23,8 @@
   },
   "x-modes": ["dry-run", "background", "drive", "guide"],
   "x-default-mode": "dry-run",
-  "x-capabilities": ["ax.query", "ax.elements", "live", "voice.out", "draw", "draw.visible", "routines"],
-  "x-client-errors": ["stale_target", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_element", "element_disabled", "background_focus", "bad_command", "draw_limit", "draw_secure_field", "draw_paused"],
+  "x-capabilities": ["ax.query", "ax.query.filtered", "ax.elements", "live", "voice.out", "draw", "draw.visible", "routines"],
+  "x-client-errors": ["stale_target", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_element", "element_disabled", "background_focus", "bad_command", "draw_limit", "draw_secure_field", "draw_paused", "app_mismatch", "ax_unavailable", "ax_timeout"],
   "x-observed-via": ["ax-press", "ax-focus", "ax-insert", "ax-value", "ax-confirm", "pid-events", "hid-events", "dry-run", "noop", "overlay"],
   "x-draw": {
     "description": "Drawing on the user's screen: shapes, ink and the written answer card, sent as ordinary computer.commands lines (acknowledged with observed.via overlay, never posting input) in every mode, Guide included. The brain sends the lines below only to clients whose session.create capabilities include draw; without it only point and the four v1 lines (circle X Y R, arrow X1 Y1 X2 Y2, highlight X Y W H, clear) go out. draw.visible: the client lets its drawing layer into the frames it sends, so the model sees its own marks. Coordinates are frame pixels; #N is an element of the named table (WireCommand.element) and the drawing follows that element. The macOS client implements all of it.",
@@ -344,17 +344,56 @@
       },
       "examples": [{"n": 2, "role": "field", "placeholder": "Search", "enabled": false, "x": 10, "y": 20, "w": 200, "h": 24}]
     },
+    "AXQueryRole": {
+      "description": "Normalized role of a filtered ax.query match. Platform roles are mapped down to these; unfiltered ax.query and ax.elements keep platform roles.",
+      "type": "string",
+      "enum": ["button", "checkbox", "radio", "menuitem", "menubutton", "popupbutton", "link", "disclosure", "tab", "field", "textarea", "searchfield", "combobox", "cell", "row", "slider", "incrementor", "colorwell", "text", "image", "window", "group", "document", "terminal", "other"]
+    },
+    "AXQueryState": {
+      "type": "string",
+      "enum": ["enabled", "disabled", "focused", "selected", "checked", "expanded", "visible"]
+    },
+    "AXQueryAction": {
+      "description": "What the element supports, advertised only: acting still goes through computer.commands and the safety gate.",
+      "type": "string",
+      "enum": ["press", "focus", "set_value", "increment", "decrement", "show_menu"]
+    },
+    "AXQueryElement": {
+      "x-swift": "AXQueryElement", "x-direction": "client-to-brain",
+      "description": "One match of a filtered ax.query (capability ax.query.filtered). id is an ordinal within this result only, not an ax.elements table id. Secure fields and everything under them are never listed and their values are never read. bounds are [x, y, w, h] in pixels of the result frame, top-left origin.",
+      "type": "object", "required": ["id", "role", "bounds", "states", "supported_actions"], "additionalProperties": false,
+      "properties": {
+        "id": {"type": "integer", "minimum": 1},
+        "role": {"$ref": "#/$defs/AXQueryRole"},
+        "name": {"type": "string", "maxLength": 200},
+        "value": {"type": "string", "maxLength": 200},
+        "bounds": {"$ref": "#/$defs/Rect"},
+        "states": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/AXQueryState"}},
+        "supported_actions": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/AXQueryAction"}}
+      },
+      "examples": [{"id": 1, "role": "button", "name": "Search", "bounds": [700, 130, 68, 28], "states": ["enabled", "visible"], "supported_actions": ["press", "focus"]}]
+    },
     "AXResult": {
       "x-events": ["ax.result"], "x-direction": "client-to-brain", "x-swift": "AXResult",
+      "description": "Answer to ax.query. A filtered query (ax.query.filtered) is answered with elements: [] and matches plus elapsed_ms, truncated and fallback_recommended; error is set instead when the query could not run (app_mismatch reads nothing and leaks no other app name).",
       "type": "object", "required": ["query_id", "elements"], "additionalProperties": false,
       "properties": {
         "query_id": {"type": "string"},
         "app": {"type": ["string", "null"]},
         "elements": {"type": "array", "items": {"$ref": "#/$defs/AXElement"}},
         "windows": {"type": "array", "items": {"$ref": "#/$defs/Rect"}},
-        "frame": {"$ref": "#/$defs/Size"}
+        "frame": {"$ref": "#/$defs/Size"},
+        "matches": {"type": "array", "maxItems": 150, "items": {"$ref": "#/$defs/AXQueryElement"}},
+        "elapsed_ms": {"type": "number", "minimum": 0},
+        "truncated": {"type": "boolean"},
+        "fallback_recommended": {"type": "boolean", "description": "True when the accessibility tree is empty or unreliable and the caller should fall back to a screenshot. False on success, including an empty targeted match list."},
+        "error": {"type": "string", "enum": ["app_mismatch", "no_target_app", "ax_unavailable", "ax_timeout"]}
       },
-      "examples": [{"query_id": "ax_1", "app": "FixtureApp", "elements": [{"role": "button", "title": "Search", "x": 700, "y": 130, "w": 68, "h": 28}], "frame": [1280, 800]}]
+      "examples": [
+        {"query_id": "ax_1", "app": "FixtureApp", "elements": [{"role": "button", "title": "Search", "x": 700, "y": 130, "w": 68, "h": 28}], "frame": [1280, 800]},
+        {"query_id": "ax_2", "app": "FixtureApp", "elements": [], "matches": [{"id": 1, "role": "button", "name": "Search", "bounds": [700, 130, 68, 28], "states": ["enabled", "visible"], "supported_actions": ["press", "focus"]}], "frame": [1280, 800], "elapsed_ms": 12.5, "truncated": false, "fallback_recommended": false},
+        {"query_id": "ax_3", "app": null, "elements": [], "matches": [], "elapsed_ms": 3.0, "truncated": false, "fallback_recommended": true, "error": "app_mismatch"}
+      ]
     },
     "AXElements": {
       "x-events": ["ax.elements"], "x-direction": "client-to-brain", "x-swift": "AXElements",
@@ -531,10 +570,24 @@
     },
     "AXQuery": {
       "x-events": ["ax.query"], "x-direction": "brain-to-client", "x-swift": "AXQuery",
-      "description": "Only sent to clients whose session.create capabilities include ax.query. The answer holds only the bound target app's elements, or the frontmost app's in a session without a target.",
+      "description": "Only sent to clients whose session.create capabilities include ax.query. The answer holds only the bound target app's elements, or the frontmost app's in a session without a target. The filter fields (app_name, roles, text_contains, only_visible, only_interactive, max_depth, max_results, timeout_ms) make it a filtered query: they are sent only to clients with the ax.query.filtered capability in a session bound to one target app, filtering happens natively during the client's traversal, and the answer carries matches instead of elements. app_name is an assertion that must match the bound target, never a selector: on mismatch the client reads nothing and answers error app_mismatch without naming another app. See protocol/accessibility-query-spec.md.",
       "type": "object", "required": ["query_id"], "additionalProperties": false,
-      "properties": {"query_id": {"type": "string"}, "app": {"type": ["string", "null"]}},
-      "examples": [{"query_id": "ax_1"}]
+      "properties": {
+        "query_id": {"type": "string"},
+        "app": {"type": ["string", "null"]},
+        "app_name": {"type": "string", "minLength": 1, "maxLength": 256},
+        "roles": {"type": "array", "minItems": 1, "maxItems": 25, "uniqueItems": true, "items": {"$ref": "#/$defs/AXQueryRole"}},
+        "text_contains": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Case-insensitive substring over the element name, label and value. Secure subtrees are excluded before matching."},
+        "only_visible": {"type": "boolean", "default": true},
+        "only_interactive": {"type": "boolean", "default": true},
+        "max_depth": {"type": "integer", "minimum": 1, "maximum": 32, "default": 12},
+        "max_results": {"type": "integer", "minimum": 1, "maximum": 150, "default": 40},
+        "timeout_ms": {"type": "integer", "minimum": 50, "maximum": 5000, "default": 400, "description": "Client walk deadline; on expiry the client returns partial matches with truncated true, or error ax_timeout when it has none."}
+      },
+      "examples": [
+        {"query_id": "ax_1"},
+        {"query_id": "ax_2", "app_name": "FixtureApp", "roles": ["button", "field"], "text_contains": "search", "only_visible": true, "only_interactive": true, "max_depth": 12, "max_results": 40, "timeout_ms": 400}
+      ]
     }
   }
 }

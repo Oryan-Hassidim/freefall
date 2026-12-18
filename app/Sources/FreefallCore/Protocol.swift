@@ -245,6 +245,45 @@ public struct LiveActivity: Codable, Equatable, Sendable {
 public struct AXQuery: Codable, Equatable, Sendable {
     public var query_id: String
     public var app: String?
+    /// Filtered query (`ax.query.filtered`): any filter field present means
+    /// filter natively during traversal and answer with `matches`.
+    /// `app_name` is an assertion matching the bound target, never a
+    /// selector; a mismatch reads nothing (`app_mismatch`).
+    public var app_name: String?
+    public var roles: [String]?
+    public var text_contains: String?
+    public var only_visible: Bool?
+    public var only_interactive: Bool?
+    public var max_depth: Int?
+    public var max_results: Int?
+    public var timeout_ms: Int?
+
+    public var filtered: Bool {
+        app_name != nil || roles != nil || text_contains != nil || only_visible != nil
+            || only_interactive != nil || max_depth != nil || max_results != nil || timeout_ms != nil
+    }
+}
+
+/// One match of a filtered `ax.query`: normalized role, collapsed name,
+/// bounds in frame pixels. `id` is an ordinal within this result only.
+public struct AXQueryElement: Codable, Equatable, Sendable {
+    public var id: Int
+    public var role: String
+    public var name: String?
+    public var value: String?
+    public var bounds: [Int]
+    public var states: [String]
+    public var supported_actions: [String]
+    public init(id: Int, role: String, name: String? = nil, value: String? = nil,
+                bounds: [Int], states: [String], supported_actions: [String]) {
+        self.id = id
+        self.role = role
+        self.name = name
+        self.value = value
+        self.bounds = bounds
+        self.states = states
+        self.supported_actions = supported_actions
+    }
 }
 
 /// One actionable element, frame in screenshot pixels of the latest frame.
@@ -301,12 +340,25 @@ public struct AXResult: Codable, Equatable, Sendable {
     public var windows: [[Int]]?
     /// [width, height] of the frame these pixel coordinates belong to.
     public var frame: [Int]?
-    public init(queryID: String, app: String?, elements: [AXElementInfo], windows: [[Int]]? = nil, frame: [Int]? = nil) {
+    /// Filtered-query answer (`ax.query.filtered`); `elements` is then empty.
+    public var matches: [AXQueryElement]?
+    public var elapsed_ms: Double?
+    public var truncated: Bool?
+    public var fallback_recommended: Bool?
+    public var error: String?
+    public init(queryID: String, app: String?, elements: [AXElementInfo], windows: [[Int]]? = nil, frame: [Int]? = nil,
+                matches: [AXQueryElement]? = nil, elapsed_ms: Double? = nil, truncated: Bool? = nil,
+                fallback_recommended: Bool? = nil, error: String? = nil) {
         query_id = queryID
         self.app = app
         self.elements = elements
         self.windows = windows
         self.frame = frame
+        self.matches = matches
+        self.elapsed_ms = elapsed_ms
+        self.truncated = truncated
+        self.fallback_recommended = fallback_recommended
+        self.error = error
     }
 }
 

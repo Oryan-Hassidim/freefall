@@ -55,6 +55,14 @@ on one side and not here fails the tests.
 - Accessibility reads only the bound target. Secure text fields and everything
   under them are never read or listed. Another app's name never goes to the
   brain (`client.state.frontmost_app` is the target's name or null).
+- Filtered accessibility queries (`query_ui`, spec:
+  `accessibility-query-spec.md`) ride on `ax.query`/`ax.result`: the filter
+  fields go only to clients with the `ax.query.filtered` capability in a
+  session bound to one target app, filtering happens natively during the
+  client's traversal (the raw tree never crosses the wire), and the answer
+  carries compact `matches` with `truncated`/`fallback_recommended`.
+  `app_name` is an assertion that must match the bound target, never a
+  selector; a mismatch reads nothing and leaks no other app's name.
 - Esc twice stops everything (`computer.input.nack` with scope `escape`). A client
   that draws clears its drawings on one Esc and says so (`draw.event` cleared).
 - Drawings never post input and are never drawn over a password field.

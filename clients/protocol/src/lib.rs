@@ -97,7 +97,7 @@ pub const BRAIN_TO_CLIENT: [&str; 15] = [
 ];
 
 /// Capabilities this skeleton implements. `live` and `voice.out` come later.
-pub const CAPABILITIES: [&str; 2] = ["ax.query", "ax.elements"];
+pub const CAPABILITIES: [&str; 3] = ["ax.query", "ax.elements", "ax.query.filtered"];
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -316,13 +316,42 @@ pub struct AxElements {
     pub unchanged: Option<bool>,
 }
 
+/// One match of a filtered `ax.query` (`ax.query.filtered`): normalized
+/// role, collapsed name, bounds in frame pixels. `id` is an ordinal within
+/// this result only, not an element-table id.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct AxQueryElement {
+    pub id: u32,
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    pub bounds: [i64; 4],
+    pub states: Vec<String>,
+    pub supported_actions: Vec<String>,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct AxResult {
     pub query_id: String,
     pub app: Option<String>,
     pub elements: Vec<AxElement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows: Option<Vec<[i64; 4]>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frame: Option<[u32; 2]>,
+    /// Filtered-query answer (`ax.query.filtered`); `elements` is then empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matches: Option<Vec<AxQueryElement>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_recommended: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 // ------------------------------------------------------------------ brain -> client
@@ -421,6 +450,40 @@ pub struct AxQuery {
     pub query_id: String,
     #[serde(default)]
     pub app: Option<String>,
+    /// Filtered query (`ax.query.filtered`): any of these fields present
+    /// means filter natively during traversal and answer with `matches`.
+    /// `app_name` is an assertion matching the bound target, never a
+    /// selector; a mismatch reads nothing (`app_mismatch`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roles: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_contains: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only_visible: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only_interactive: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_depth: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_results: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u32>,
+}
+
+impl AxQuery {
+    /// True when this is a filtered query (any filter field present).
+    pub fn filtered(&self) -> bool {
+        self.app_name.is_some()
+            || self.roles.is_some()
+            || self.text_contains.is_some()
+            || self.only_visible.is_some()
+            || self.only_interactive.is_some()
+            || self.max_depth.is_some()
+            || self.max_results.is_some()
+            || self.timeout_ms.is_some()
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
