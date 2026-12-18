@@ -201,6 +201,90 @@ impl<T: Transport> Client<T> {
         self.cfg.scope.binding()
     }
 
+    /// Answer a filtered `ax.query` (`query_ui`): filter natively in the
+    /// client, send only compact matches. `app_name` is an assertion
+    /// against the bound target; a mismatch reads nothing and names no
+    /// other app. An empty tree gets one short retry (Chromium/Electron
+    /// build their accessibility tree lazily on first touch).
+    fn answer_filtered_query(&mut self, q: &AxQuery, app: Option<String>) -> Result<(), String> {
+        let t0 = Instant::now();
+        let timeout = Duration::from_millis(q.timeout_ms.unwrap_or(400) as u64);
+        let deadline = t0 + timeout;
+        let mut result = AxResult {
+            query_id: q.query_id.clone(),
+            app: app.clone(),
+            elements: Vec::new(),
+            windows: None,
+            frame: None,
+            matches: Some(Vec::new()),
+            elapsed_ms: Some(0.0),
+            truncated: Some(false),
+            fallback_recommended: Some(true),
+            error: None,
+        };
+        if let Some(want) = &q.app_name {
+            let matches_app = app
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case(want.trim()));
+            if !matches_app {
+                result.app = None;
+                result.error = Some("app_mismatch".into());
+                result.elapsed_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
+                return self.send(ev::AX_RESULT, &result);
+            }
+        }
+        match (self.binding(), self.frames.back().map(|(_, m)| *m)) {
+            (Some(target), Some(m)) => {
+                result.frame = Some(m.frame);
+                let mut outcome = None;
+                for attempt in 0..2 {
+                    if attempt > 0 {
+                        // Lazy tree: give it a moment, still inside the deadline.
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            break;
+                        }
+                        std::thread::sleep(left.min(Duration::from_millis(50)));
+                    }
+                    match self.b.ax.tree(target, m.region, m.frame) {
+                        Ok(tree) => {
+                            let out = crate::query::run_query(&tree, target, m.frame, q, deadline);
+                            let retry = out.matches.is_empty()
+                                && out.fallback_recommended
+                                && out.error.is_none()
+                                && Instant::now() < deadline;
+                            outcome = Some(out);
+                            if !retry {
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            outcome = Some(crate::query::QueryOutcome {
+                                matches: Vec::new(),
+                                truncated: false,
+                                fallback_recommended: true,
+                                error: Some("ax_unavailable".into()),
+                            });
+                            break;
+                        }
+                    }
+                }
+                if let Some(out) = outcome {
+                    result.matches = Some(out.matches);
+                    result.truncated = Some(out.truncated);
+                    result.fallback_recommended = Some(out.fallback_recommended);
+                    result.error = out.error;
+                }
+            }
+            _ => {
+                result.app = None;
+                result.error = Some("no_target_app".into());
+            }
+        }
+        result.elapsed_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
+        self.send(ev::AX_RESULT, &result)
+    }
+
     /// Send `session.create` and wait for `session.created`.
     pub fn start(&mut self, timeout: Duration) -> Result<SessionCreated, String> {
         let mut modes = vec![Mode::DryRun];
@@ -214,6 +298,7 @@ impl<T: Transport> Client<T> {
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
+            capabilities.push(CAPABILITIES[2].to_string()); // filtered queries read the bound target only
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
@@ -439,26 +524,36 @@ impl<T: Transport> Client<T> {
             }
             BrainEvent::AxQuery(q) => {
                 // Only the bound target's elements; without one, nothing (no other app is read).
-                let (elements, frame) = match (self.binding(), self.frames.back().map(|(_, m)| *m)) {
-                    (Some(target), Some(m)) => {
-                        let tree = self.b.ax.tree(target, m.region, m.frame)?;
-                        (privacy::element_table(&tree, target, m.frame).0, Some(m.frame))
-                    }
-                    _ => (Vec::new(), None),
-                };
                 let app = match &self.cfg.scope {
                     CaptureScope::Private { name, .. } => Some(name.clone()),
                     CaptureScope::FullScreen { .. } => None,
                 };
-                self.send(
-                    ev::AX_RESULT,
-                    &AxResult {
-                        query_id: q.query_id.clone(),
-                        app,
-                        elements,
-                        frame,
-                    },
-                )?;
+                if q.filtered() {
+                    self.answer_filtered_query(q, app)?;
+                } else {
+                    let (elements, frame) = match (self.binding(), self.frames.back().map(|(_, m)| *m)) {
+                        (Some(target), Some(m)) => {
+                            let tree = self.b.ax.tree(target, m.region, m.frame)?;
+                            (privacy::element_table(&tree, target, m.frame).0, Some(m.frame))
+                        }
+                        _ => (Vec::new(), None),
+                    };
+                    self.send(
+                        ev::AX_RESULT,
+                        &AxResult {
+                            query_id: q.query_id.clone(),
+                            app,
+                            elements,
+                            windows: None,
+                            frame,
+                            matches: None,
+                            elapsed_ms: None,
+                            truncated: None,
+                            fallback_recommended: None,
+                            error: None,
+                        },
+                    )?;
+                }
             }
             BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
         }

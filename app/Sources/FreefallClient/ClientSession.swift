@@ -262,6 +262,7 @@ public final class ClientSession {
     /// What this client tells the brain it can do.
     var capabilities: [String] {
         var c = Freefall.capabilities
+        if config.targetApp != nil { c.append("ax.query.filtered") }  // filtered queries read the bound target only
         if overlay != nil {
             c.append("draw")
             if config.drawingsVisible && config.captureMode == .screen && !config.isPrivate { c.append("draw.visible") }
@@ -646,6 +647,10 @@ public final class ClientSession {
     }
 
     func answerAX(_ q: AXQuery) {
+        if q.filtered {
+            answerFilteredAX(q)
+            return
+        }
         // A session with a target app answers about that target only (in
         // Private mode, the process the capture is bound to); the query's own
         // `app` is ignored.
@@ -662,6 +667,35 @@ public final class ClientSession {
                 self.send(EventType.axResult, AXResult(queryID: q.query_id, app: name, elements: els, windows: wins,
                                                           frame: mapping.map { [$0.shotW, $0.shotH] }))
                 self.events.axQuery(q, els.count, Date().timeIntervalSince(t0) * 1000)
+            }
+        }
+    }
+
+    /// Filtered `ax.query` (`query_ui`): bound target only, filtered
+    /// natively during traversal (`AXFilteredQuery`), compact matches only.
+    func answerFilteredAX(_ q: AXQuery) {
+        let target = config.targetApp
+        let bound = config.isPrivate ? capturer?.bound : nil
+        let mapping = latest
+        let t0 = Date()
+        axWork.async { [weak self] in
+            let outcome: AXFilteredQuery.Outcome
+            if target == nil {
+                outcome = AXFilteredQuery.Outcome(error: "no_target_app")
+            } else {
+                let app = AXSearch.app(target: target, bound: bound)
+                outcome = AXFilteredQuery.run(app: app, mapping: mapping, query: q)
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let elapsed = Date().timeIntervalSince(t0) * 1000
+                self.send(EventType.axResult, AXResult(queryID: q.query_id, app: outcome.app, elements: [],
+                                                          frame: mapping.map { [$0.shotW, $0.shotH] },
+                                                          matches: outcome.matches, elapsed_ms: elapsed,
+                                                          truncated: outcome.truncated,
+                                                          fallback_recommended: outcome.fallbackRecommended,
+                                                          error: outcome.error))
+                self.events.axQuery(q, outcome.matches.count, elapsed)
             }
         }
     }
