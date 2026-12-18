@@ -164,6 +164,7 @@ flowchart LR
 - **Realtime and computer-use models.** OpenAI Realtime, Gemini Live and Gemini Computer Use are supported providers.
 - **Live mode (preview).** An always-on voice and screen session: one realtime model hears you, watches the screen and acts through tools while you talk. See [Live mode](#live-mode-preview).
 - **Six clocks.** Every action logs observation, transport, inference, dispatch, app response and feedback time to local JSONL. `freefall replay` prints the table; `freefall bench` measures capture and provider latency.
+- **Accessibility-first turns.** In a target-bound session the planner first runs a deterministic native filter over the target app's accessibility tree (`query_ui`: roles, text, visible/interactive, caps) and, when it finds matches, plans from that compact list alone — no screenshot and no full element table that turn. Vision is the fallback when the query recommends it or the task is inherently visual. See [protocol/accessibility-query-spec.md](protocol/accessibility-query-spec.md).
 - **MCP server.** `freefall mcp` lets other agents (Claude Code, Codex, Cursor) watch the screen, start tasks and send commands through the same safety gate. See [Use it from other agents](#use-it-from-other-agents-mcp).
 - **Brain server.** `freefall serve` runs the planner, decision model, safety gate and task list behind a local WebSocket. The macOS app streams frames and audio to it.
 - **Out of your way.** The app acts in Background mode by default and asks only before sending, deleting, paying or entering a password. Esc twice stops everything. The command line stays dry-run unless you pass `--live`. See [Safety](#safety).
@@ -371,6 +372,7 @@ Tools:
 | Tool | What it does |
 |---|---|
 | `freefall_observe` | Latest screen frame plus label, mode and tasks |
+| `freefall_query_ui` | Filtered accessibility matches from the bound target app (roles/text/visible/interactive, `max_results` 40 by default); no image. `fallback_recommended: true` means use `freefall_observe` instead |
 | `freefall_run_task` | Start a task (`text`, `mode`, optional `provider` and `decider`); returns a task id |
 | `freefall_task_status`, `freefall_tasks` | Follow one task or list them |
 | `freefall_act` | Send command lines, validated and passed through the safety gate |
@@ -466,6 +468,8 @@ inspect X Y W H     say "short spoken reply"                done "summary"
 task add "..." | task activate ID | task done ID | note "..."
 point "Click the \"Apply\" button"   (pointer lane, when configured)
 press #N            type #N "text"      focus #N             (accessibility element N)
+query_ui [roles=button,field] [text="search"] [all] [max=N]   (brain only: next turn lists only matching accessibility elements, no screenshot)
+screenshot          (brain only: next turn gets a screenshot)
 open "Safari"       open "Downloads"                        (open an app or a folder)
 open "https://example.com"   open "mailto:hello@example.com"  (Mac app, web page or mail draft)
 point X Y ["label"] | point #N ["label"]                     (Guide mode: show, never act)
@@ -489,7 +493,9 @@ circle X Y R        arrow X1 Y1 X2 Y2   highlight X Y W H    clear   (ink on the
 
 On macOS, `open` can use an app's localized display name even when the Mac uses a different language. After trying filenames and running apps, Freefall checks names and bundle identifiers in the usual Applications folders. A translated name never wins over another app's filename, bundle identifier or Info.plist name. If several installed apps match at the same level, nothing opens: use the exact filename or the bundle identifier. In Private mode, `open` still opens only the shared app, whichever of its names you use.
 
-Coordinates are screenshot pixels; the executor maps them to screen points. When the app limits itself to one target app, each turn also lists that app's accessibility elements as `#N`, and the model can act on an element by its number instead of guessing pixels. The app checks the element again right before acting and refuses if it changed.
+Coordinates are screenshot pixels; the executor maps them to screen points. When the app limits itself to one target app, a screenshot turn also lists that app's accessibility elements as `#N`, and the model can act on an element by its number instead of guessing pixels. The app checks the element again right before acting and refuses if it changed.
+
+Before a screenshot turn, the brain queries the target app's accessibility tree natively with a deterministic filter (`query_ui`, capability `ax.query.filtered`) and feeds the planner only the compact matches (at most 40 by default: role, name, bounds, states, supported actions). When that succeeds the turn carries no image and no full element table; the planner acts on a match's centre coordinates or the keyboard, through the same safety gate and mode, and can narrow the next query (`query_ui roles=button text="search"`) or ask for vision (`screenshot`). The client filters during its traversal — the raw tree never crosses the wire — reads only the bound target app (an `app_name` filter is an assertion against that target, never a selector for another app), never lists password fields or anything under them, and truncates values. This needs the same Accessibility permission as the element table. When the tree is empty, unavailable or canvas-only, the result says `fallback_recommended: true` and the usual screenshot turn runs. Design and limits: [protocol/accessibility-query-spec.md](protocol/accessibility-query-spec.md).
 
 For models that use a 0–1000 grid, Guide scales each point of a pen or marker stroke to the screenshot. It clips the bounds of boxes, highlights, ellipses and eraser marks to the frame. If both ends of a line or arrow land on one pixel, Guide rejects it.
 
