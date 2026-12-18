@@ -143,6 +143,37 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         ]
 
     @m.tool()
+    async def freefall_query_ui(
+        app_name: str | None = None,
+        roles: list[str] | None = None,
+        text_contains: str | None = None,
+        only_visible: bool = True,
+        only_interactive: bool = True,
+        max_depth: int = 12,
+        max_results: int = 40,
+        timeout_ms: int = 400,
+    ) -> dict:
+        """Query the bound target app's accessibility tree natively and return
+        only the filtered matches (id, role, name, value, bounds, states,
+        supported_actions) plus elapsed_ms, truncated and
+        fallback_recommended. No screenshot is taken or returned: prefer this
+        over freefall_observe when looking for a control or text, and fall
+        back to observe when fallback_recommended is true. app_name is an
+        assertion matching the bound target, never a selector for another app.
+        Roles are normalized (button, field, link, checkbox, tab, ...)."""
+        filt = {
+            "app_name": app_name,
+            "roles": roles,
+            "text_contains": text_contains,
+            "only_visible": only_visible,
+            "only_interactive": only_interactive,
+            "max_depth": max_depth,
+            "max_results": max_results,
+            "timeout_ms": timeout_ms,
+        }
+        return await bridge.call("query_ui", filter={k: v for k, v in filt.items() if v is not None})
+
+    @m.tool()
     async def freefall_run_task(
         text: str,
         mode: Mode | None = None,

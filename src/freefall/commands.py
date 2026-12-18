@@ -16,6 +16,13 @@ One command per line; a line is executed as soon as its newline arrives.
                          puts the picture on the clipboard)
     press #N | click #N  type #N "text"  focus #N   (act on element N of the
                                                      accessibility table)
+    query_ui [roles=button,field] [text="search"] [all] [max=N]
+                                                    (brain only: next turn
+                                                     lists only matching
+                                                     accessibility elements,
+                                                     no screenshot)
+    screenshot                                      (brain only: next turn
+                                                     gets a screenshot)
     point X Y ["label"] | point #N ["label"]        (Guide: show, never act)
     circle X Y R    arrow X1 Y1 X2 Y2    highlight X Y W H    clear
     box, ellipse, line, stroke, step, label, card, text, pen, marker, erase,
@@ -65,7 +72,11 @@ VERBS = {
     "open",
     "ink",
     "copy",
+    "query_ui",
+    "screenshot",
 } | INK_VERBS
+# Brain-only observation lines: never sent to the client, never act.
+OBSERVE_VERBS = {"query_ui", "screenshot"}
 VERB_ALIASES = {
     "doubleclick": "double",
     "double_click": "double",
@@ -435,6 +446,34 @@ def parse_line(
             if error := link_error(text):
                 return bad(error)
         return Command(verb, {"text": text}, raw, index)
+
+    if verb == "screenshot":
+        if rest:
+            return bad("screenshot takes no arguments")
+        return Command("screenshot", {}, raw, index)
+
+    if verb == "query_ui":
+        # query_ui [roles=button,field] [text="search"] [all] [max=N]
+        filt: dict[str, Any] = {}
+        tail = rest
+        while tail:
+            m2 = re.match(r'(roles|text|max)=("[^"]*"|\S+)\s*(.*)$', tail, re.S)
+            if m2:
+                key, value, tail = m2.group(1), _unquote(m2.group(2)), m2.group(3).strip()
+                if key == "roles":
+                    filt["roles"] = [r for r in re.split(r"[,\s]+", value) if r]
+                elif key == "text":
+                    filt["text_contains"] = value
+                elif value.isdigit():
+                    filt["max_results"] = int(value)
+                else:
+                    return bad("query_ui max=N needs a number")
+            elif tail == "all" or tail.startswith("all "):
+                filt["only_interactive"] = False
+                tail = tail[3:].strip()
+            else:
+                return bad('query_ui takes roles=button,field, text="search", all, max=N')
+        return Command("query_ui", {"filter": filt}, raw, index)
 
     tokens = [t for t in re.split(r"[\s,]+", rest) if t]
 

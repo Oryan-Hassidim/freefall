@@ -39,7 +39,7 @@ from ..safety import egress
 from ..safety.gate import TypedLine
 from ..tasks import TaskStore
 from ..tasks.routines import Recording
-from ..elements import ElementStore
+from ..elements import ElementStore, normalize_query_filter, parse_query_result, query_error_result
 from ..types import Frame
 from .dispatch import DryRunOnly, MissingKey, SessionBrain, WireGate, WireSink, scripted
 from . import routines
@@ -1006,6 +1006,17 @@ class Session:
             printer=lambda _: None,
             pointer=None if guide else self.pointer(),  # the pointer lane clicks: never in Guide
             elements=self.elements if self.target_app and not self.local else None,
+            # Accessibility-first turns: only for a planning brain in a
+            # target-bound session whose client filters natively.
+            query_ui=(
+                self.query_ui
+                if planning
+                and not guide
+                and self.target_app
+                and not self.local
+                and "ax.query.filtered" in self.capabilities
+                else None
+            ),
             app_notes=AppNotes.in_data_dir(cfg.data_dir) if self.app_notes and getattr(cfg, "data_dir", "") else None,
             telemetry=self.telemetry,
             frames_held=lambda: self.frames_held,
@@ -1319,6 +1330,11 @@ class Session:
         "mode_unavailable": "that mode is not available",
         "guide_mode": "Guide mode never acts; switch to Background or Drive to run it",
     }
+    # An instant scroll the app accepted, but the screen did not show it.
+    SCROLL_NOT_SEEN = {
+        "no_change": "scrolled, but nothing on screen moved. Point at what should scroll and say it again.",
+        "unchecked": "scroll sent, but no new screen frame came to check that anything moved.",
+    }
 
     def start_instant(self, text, intent, mode=None, decider=None, user=False):
         """Run an instant command as a task of its own (src/freefall/instant.py)."""
@@ -1359,9 +1375,22 @@ class Session:
                 lines = instant.plan(intent, frame.width, frame.height, self.pointer_px(frame))
                 await self.publish_tasks()
                 await b.raw(lines)
-            failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
+                failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
+                ran = not failed and len(b.timings) >= len(lines)
+                # A scroll the client accepted can still move nothing (the
+                # point is over a part that does not scroll, or the app
+                # ignores the event): it is done only when the screen shows it.
+                moved = True
+                if ran and intent.kind in ("scroll", "repeat") and not b.cfg.dry_run:
+                    moved = await b.screen_moved()
             self.tasks.note("instant: " + "; ".join(b.confirmed), t.id)
-            if failed or len(b.timings) < len(lines):
+            if ran and moved is not True:
+                self.stopped.add(t.id)
+                status = "no_change" if moved is False else "unchecked"
+                why = self.SCROLL_NOT_SEEN[status]
+                self.tasks.note(why, t.id)
+                await self.emit("error", code="instant", message=f"“{t.title[:80]}”: {why}"[:300])
+            elif not ran:
                 self.stopped.add(t.id)
                 why = (
                     failed[0].extra.get("error")
@@ -1538,6 +1567,33 @@ class Session:
         if self.frame_guard is not None:
             self.frame_guard.learn(self.ax_frame, self.ax_windows)
         return [e for e in reply.get("elements", []) if isinstance(e, dict)]
+
+    async def query_ui(self, raw_filter=None):
+        """Filtered accessibility query (`query_ui`) against the bound target.
+
+        The client filters natively during its traversal; only the compact
+        matches come back. Never reads another app: without a bound target,
+        or without the `ax.query.filtered` capability, the result is a
+        synthesized error with `fallback_recommended` (use a screenshot).
+        """
+        filt = normalize_query_filter(raw_filter)
+        if not self.target_app or self.local:
+            return query_error_result("no_target_app")
+        if "ax.query.filtered" not in self.capabilities:
+            return query_error_result("unsupported")
+        key = "ax_" + uuid.uuid4().hex
+        data = {k: v for k, v in filt.items() if v is not None}
+        reply = await self.request(key, "ax.query", filt["timeout_ms"] / 1000 + 0.5, query_id=key, **data)
+        if not reply:
+            return query_error_result("ax_timeout")
+        if "matches" not in reply:
+            # An old client ignored the filter fields and answered
+            # unfiltered; never pass that on as if it were filtered.
+            return query_error_result("unsupported")
+        try:
+            return parse_query_result(reply, filt)
+        except ValueError:
+            return query_error_result("ax_unavailable")
 
     async def refresh_guard(self):
         """Fetch window rects for the client's newest frame size; the guard
@@ -1718,6 +1774,8 @@ class Session:
             # MCP: the newest frame may be stale, so nothing is shown, judged or acted on.
             raise ValueError(self.held_message())
         match op:
+            case "query_ui":
+                return await self.query_ui(args.get("filter"))
             case "observe":
                 if not await self.ring.wait_first():
                     raise ValueError("no screen frame")

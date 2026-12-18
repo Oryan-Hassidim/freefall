@@ -19,9 +19,31 @@ use crate::keys::{is_modifier, normalize_key, parse_combo};
 use crate::links::link_error;
 
 pub const VERBS: &[&str] = &[
-    "move", "click", "double", "drag", "scroll", "type", "press", "hold", "release", "wait", "inspect", "say", "done",
-    "task", "note", "point", "focus", "open", "ink", "copy",
+    "move",
+    "click",
+    "double",
+    "drag",
+    "scroll",
+    "type",
+    "press",
+    "hold",
+    "release",
+    "wait",
+    "inspect",
+    "say",
+    "done",
+    "task",
+    "note",
+    "point",
+    "focus",
+    "open",
+    "ink",
+    "copy",
+    "query_ui",
+    "screenshot",
 ];
+/// Brain-only observation lines: never sent to the client, never act.
+pub const OBSERVE_VERBS: &[&str] = &["query_ui", "screenshot"];
 pub const VERB_ALIASES: &[(&str, &str)] = &[
     ("doubleclick", "double"),
     ("double_click", "double"),
@@ -525,6 +547,67 @@ pub fn parse_line(
 
     if draw::is_draw_verb(&verb) {
         return draw::parse(&verb, &verb_word, &rest, raw, index, bounds, elements);
+    }
+
+    if verb == "screenshot" {
+        if !rest.is_empty() {
+            return bad("screenshot takes no arguments".into());
+        }
+        return Some(Parsed::Command(Command::new("screenshot", Map::new(), raw, index)));
+    }
+
+    if verb == "query_ui" {
+        // query_ui [roles=button,field] [text="search"] [all] [max=N]
+        let mut filt = Map::new();
+        let mut tail = rest.as_str();
+        while !tail.is_empty() {
+            if tail == "all" || tail.starts_with("all ") {
+                filt.insert("only_interactive".into(), json!(false));
+                tail = strip(&tail[3..]);
+                continue;
+            }
+            let Some((key, after)) = ["roles", "text", "max"]
+                .iter()
+                .find_map(|k| tail.strip_prefix(&format!("{k}=")).map(|a| (*k, a)))
+            else {
+                return bad("query_ui takes roles=button,field, text=\"search\", all, max=N".into());
+            };
+            let (value, next) = if let Some(quoted) = after.strip_prefix('"') {
+                match quoted.find('"') {
+                    Some(end) => (&after[..end + 2], strip(&quoted[end + 1..])),
+                    None => (after, ""),
+                }
+            } else {
+                match after.find(char::is_whitespace) {
+                    Some(end) => (&after[..end], strip(&after[end..])),
+                    None => (after, ""),
+                }
+            };
+            let value = unquote(value);
+            match key {
+                "roles" => {
+                    let roles: Vec<&str> = value
+                        .split(|c: char| c == ',' || c.is_whitespace())
+                        .filter(|r| !r.is_empty())
+                        .collect();
+                    filt.insert("roles".into(), json!(roles));
+                }
+                "text" => {
+                    filt.insert("text_contains".into(), json!(value));
+                }
+                _ if !value.is_empty() && value.chars().all(|c| c.is_ascii_digit()) => {
+                    filt.insert("max_results".into(), json!(value.parse::<i64>().unwrap_or(0)));
+                }
+                _ => return bad("query_ui max=N needs a number".into()),
+            }
+            tail = next;
+        }
+        return Some(Parsed::Command(Command::new(
+            "query_ui",
+            args! {"filter" => Value::Object(filt)},
+            raw,
+            index,
+        )));
     }
 
     if STRING_VERBS.contains(&verb.as_str()) {

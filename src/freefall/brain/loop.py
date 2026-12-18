@@ -31,6 +31,7 @@ from ..commands import (
     MAX_STROKES_PER_TURN,
     MUTATING,
     NORM1000,
+    OBSERVE_VERBS,
     Command,
     LineParser,
     Rejected,
@@ -41,6 +42,7 @@ from ..commands import (
     quote,
 )
 from ..decide import base as dq
+from ..elements import query_lines
 from ..decide.base import Decider
 from ..open_links import SCHEME
 from ..providers.base import Message, Provider, ProviderError, blip_delay, next_step, unreadable_reply
@@ -103,6 +105,12 @@ RETARGET_POLL_S = 0.05
 # cannot change and more turns only repeat the refusal.
 REFUSED_TURNS_LIMIT = 3
 REFUSED_STUCK = "every line was refused"
+# Told after an app opened in Background mode (the client said `open: app`).
+BACKGROUND_OPENED = (
+    "{line} ran. In Background mode the app opens but stays behind the window in front, so the screenshot "
+    "may still show another app in front: that is expected. Keys and typing now go to it. Do not open it "
+    "again to bring it forward; carry on with the task, or write done if opening it was the task."
+)
 
 # Roles that keep keyboard focus once clicked or pressed (Return there
 # submits the field's form or does nothing; it presses no button).
@@ -392,6 +400,7 @@ class Brain:
         user_idle: Callable[[], float] | None = None,
         pointer=None,
         elements=None,
+        query_ui=None,
         app_notes=None,
         front_app: FrontApp | None = None,
         frames_held: Callable[[], tuple[str, float] | None] | None = None,
@@ -430,6 +439,14 @@ class Brain:
         # None = no tables here, coordinates only.
         self.elements = elements
         self.table = None  # the table shown to the model this turn
+        # Filtered accessibility query (`query_ui`): an async callable taking
+        # a filter dict and returning a query_ui_result dict, or None when
+        # this session cannot query (no bound target / old client). When it
+        # succeeds, the turn is text-only: no screenshot, no full table.
+        self.query_ui = query_ui
+        self._query_filter: dict | None = None  # planner's targeted filter for next turn
+        self._force_screenshot = False  # planner asked for a visual turn
+        self._query_matches: list[dict] = []  # this turn's query matches, for the gate's hit test
         # Where the pointer and keyboard focus will be once the lines assessed
         # so far have run (safety gate targets, `_plan`), and where the
         # held mouse button went down.
@@ -845,13 +862,20 @@ class Brain:
             self.feedback.append(line)
 
     def _hit(self, x: int, y: int) -> dict | None:
-        """The smallest element of this turn's table under a point, or None."""
+        """The smallest element of this turn's table under a point, or None.
+        On a text-only query turn the query matches stand in for the table,
+        so the gate still knows what a click lands on (a field keeps focus
+        for the typing after it; a named button is checked by name)."""
         table = self.table
-        if table is None:
+        if table is not None:
+            items = table.elements.items()
+        elif self._query_matches:
+            items = enumerate(self._query_matches)
+        else:
             return None
         hits = [
             (el["w"] * el["h"], n, el)
-            for n, el in table.elements.items()
+            for n, el in items
             if el["x"] <= x < el["x"] + el["w"] and el["y"] <= y < el["y"] + el["h"]
         ]
         return min(hits, key=lambda h: (h[0], h[1]))[2] if hits else None
@@ -1348,6 +1372,33 @@ class Brain:
         if cmd.verb == "inspect":
             self._inspected = True
         cmd = self._snap(cmd)
+        if cmd.verb in OBSERVE_VERBS:
+            # Brain-only observation lines: they choose how the next turn
+            # looks at the app. Nothing is posted, so no gate and no wire.
+            if assessment is not None:
+                assessment.cancel()
+            timing.dispatched_t = self.clock.now()
+            if cmd.verb == "screenshot":
+                self._force_screenshot = True
+                self._query_filter = None
+                timing.extra["verdict"] = "allow"
+                self.confirmed.append(f"{cmd.as_written} (ok)")
+                self.feedback.append("Next turn gets a screenshot.")
+            elif self.query_ui is None:
+                timing.extra["verdict"] = "deny"
+                timing.extra["error"] = "query_ui unavailable"
+                self.confirmed.append(f"{cmd.as_written} (error: query_ui unavailable here)")
+                self.feedback.append(
+                    "query_ui is unavailable in this session (it needs a target-bound client "
+                    "with native filtering); use the screenshot and element table."
+                )
+            else:
+                self._query_filter = cmd.args.get("filter") or {}
+                self._force_screenshot = False
+                timing.extra["verdict"] = "allow"
+                self.confirmed.append(f"{cmd.as_written} (ok)")
+            self._finish_timing(timing)
+            return
         if cmd.verb == "point":
             if assessment is not None:
                 assessment.cancel()  # each line the pointer returns is gated on its own
@@ -1501,6 +1552,12 @@ class Brain:
                 self._opened = None
             else:
                 self._opened = res.opened_app or cmd.args["text"]
+            if self.cfg.background and res.opened_kind == "app":
+                # Background never brings an app forward, so the next
+                # screenshot still shows the old app in front. Without this a
+                # model opened the app again and again ("switch to safari"
+                # repeated for 23 s, public benchmark).
+                self.feedback.append(BACKGROUND_OPENED.format(line=cmd.as_written))
         if res.error:
             timing.extra["error"] = res.error
             self._not_run(cmd)
@@ -1714,10 +1771,71 @@ class Brain:
         frames = self.ring.latest(self.cfg.frames_per_turn)
         frame = frames[-1]
         self.draw_budget.new_turn()
+        # Accessibility first: a deterministic native query before any
+        # screenshot is sent. On success this turn is text-only (filtered
+        # matches, no image, no full table); on fallback/error/empty it is
+        # the usual screenshot turn. The frame is still held locally for
+        # coordinate validation and the safety gate either way.
+        query_result = None
+        text_only = False
+        if self.query_ui is not None and not self.cfg.guide and not self.extra_images:
+            if self._force_screenshot:
+                self._force_screenshot = False
+                self._log("query_ui", turn=turn, skipped="screenshot_requested", screenshot_sent=True)
+            else:
+                filt = self._query_filter or {}
+                self._query_filter = None
+                try:
+                    query_result = await self.query_ui(filt)
+                except Exception as exc:  # a failed query falls back to vision
+                    self._log("query_ui", turn=turn, error=type(exc).__name__, screenshot_sent=True)
+                    query_result = None
+                if query_result is not None:
+                    text_only = bool(
+                        query_result.get("elements")
+                        and not query_result.get("error")
+                        and not query_result.get("fallback_recommended")
+                    )
+                    self._log(
+                        "query_ui",
+                        turn=turn,
+                        matches=len(query_result.get("elements") or []),
+                        elapsed_ms=query_result.get("elapsed_ms"),
+                        truncated=bool(query_result.get("truncated")),
+                        fallback=bool(query_result.get("fallback_recommended")),
+                        error=query_result.get("error"),
+                        screenshot_sent=not text_only,
+                    )
+                    if not text_only and query_result.get("error"):
+                        self.feedback.append(
+                            f"Accessibility query unavailable ({query_result['error']}); "
+                            "this turn has a screenshot instead."
+                        )
+        self._query_matches = (
+            [
+                {
+                    "role": el["role"],
+                    "title": el.get("name"),
+                    "x": el["bounds"][0],
+                    "y": el["bounds"][1],
+                    "w": el["bounds"][2],
+                    "h": el["bounds"][3],
+                }
+                for el in query_result["elements"]
+            ]
+            if text_only and query_result
+            else []
+        )
         # The element table read for this frame (the client sends it just
         # after the frame); none when the client sends no tables or its newest
-        # one is for another frame size.
-        self.table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
+        # one is for another frame size. A text-only turn shows no table.
+        self.table = (
+            None
+            if text_only
+            else await self.elements.wait_for(frame.seq, frame.width, frame.height)
+            if self.elements
+            else None
+        )
         # A new turn: lines that move focus have run, and client_focus() reads
         # their time against the client's reports instead.
         self._client_stale = False
@@ -1760,8 +1878,9 @@ class Brain:
             hints=self.hints,
             dry_run=self.cfg.dry_run,
             space=self.space,
-            elements=table.lines(self.space) if table else None,
-            elements_truncated=bool(table and table.truncated),
+            elements=query_lines(query_result, self.space) if text_only else table.lines(self.space) if table else None,
+            elements_truncated=bool(query_result.get("truncated")) if text_only else bool(table and table.truncated),
+            observation="query" if text_only else "screenshot",
             guide=self.cfg.guide,
             app_notes=self.app_notes.for_app(self.notes_app()) if self.app_notes else None,
         )
@@ -1771,7 +1890,7 @@ class Brain:
             **{**parts, "hints": [h for h in self.hints if h not in self.private_hints], "app_notes": None}
         )
         self.feedback = []
-        images = list(frames) + self.extra_images
+        images = [] if text_only else list(frames) + self.extra_images
         self.extra_images = []
         prompt = system_prompt(
             self.space,
@@ -1783,6 +1902,8 @@ class Brain:
             app_client=self.cfg.app_client,
             draw=self.cfg.draw,
             draw_visible=self.cfg.draw_visible,
+            query_ui=self.query_ui is not None and not self.cfg.guide,
+            text_only=text_only,
         )
         messages = [Message("system", prompt), Message("user", context)]
         self.print(
@@ -1796,7 +1917,8 @@ class Brain:
             frame_t=frame.t,
             request_t=request_t,
             context=logged,
-            elements=len(table) if table else 0,
+            elements=len(query_result.get("elements") or []) if text_only else len(table) if table else 0,
+            observation="query" if text_only else "screenshot",
         )
 
         parser = LineParser(width=frame.width, height=frame.height, space=self.space, elements=table if table else None)
@@ -1826,7 +1948,9 @@ class Brain:
         disp_task = asyncio.create_task(dispatcher())
         replan_task = None
         replan = self.cfg.replan_check if self.cfg.replan_check is not None else not self.cfg.dry_run
-        if replan and not self.cfg.guide:
+        if replan and not self.cfg.guide and not text_only:
+            # A text-only turn sends no frame anywhere, decider included;
+            # the next turn's query sees the changed app anyway.
             replan_task = asyncio.create_task(self._replan_watch(request_t))
         stream = self.provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens)
         line_start: float | None = None
@@ -2169,6 +2293,23 @@ class Brain:
                     )
             self._last_mutating_cmd = None
         return no_change
+
+    async def screen_moved(self) -> bool | None:
+        """After the last action line that ran: True when a changed frame
+        shows it (or one was counted since), False when newer frames came and
+        none changed, None when no newer frame came at all (cannot tell).
+        Waits at most app_response_timeout_s. Used where nothing else checks
+        the screen afterwards: an instant scroll (public benchmark, "scroll
+        down" reported done while the page stayed still)."""
+        if self._last_dispatch_t is None or self._seq_at_mutation is None:
+            return None
+        changed = await self.ring.wait_change_after(
+            self._last_dispatch_t, self.cfg.app_response_timeout_s, client_t=self._last_dispatch_client_t
+        )
+        if changed is not None or self._moved_since_mutation(self._last_posted_client_t):
+            return True
+        newest = self.ring.newest()
+        return False if newest is not None and newest.seq > self._seq_at_mutation else None
 
     def _moved_since_mutation(self, client_t: float | None) -> bool:
         """The ring counted a changed frame since the last click or Return.

@@ -36,6 +36,202 @@ TEXT_KEYS = ("title", "label", "placeholder", "id", "value", "help", "ancestor",
 # client lists those elements first; the prompt marks them, so the model
 # targets what is on top instead of a control behind it with the same name.
 LAYERS = ("menu", "popover", "sheet", "dialog")
+# Filtered accessibility queries (`query_ui`, protocol/accessibility-query-
+# spec.md): the client filters natively during its traversal; the brain only
+# validates the request it sends and cleans the compact result it gets back.
+QUERY_ROLES = (
+    "button",
+    "checkbox",
+    "radio",
+    "menuitem",
+    "menubutton",
+    "popupbutton",
+    "link",
+    "disclosure",
+    "tab",
+    "field",
+    "textarea",
+    "searchfield",
+    "combobox",
+    "cell",
+    "row",
+    "slider",
+    "incrementor",
+    "colorwell",
+    "text",
+    "image",
+    "window",
+    "group",
+    "document",
+    "terminal",
+    "other",
+)
+QUERY_ROLE_ALIASES = {"text_field": "field", "menu_item": "menuitem", "list_item": "cell"}
+QUERY_STATES = {"enabled", "disabled", "focused", "selected", "checked", "expanded", "visible"}
+QUERY_ACTIONS = {"press", "focus", "set_value", "increment", "decrement", "show_menu"}
+QUERY_ERRORS = {"app_mismatch", "no_target_app", "ax_unavailable", "ax_timeout", "unsupported"}
+QUERY_DEFAULTS = {
+    "only_visible": True,
+    "only_interactive": True,
+    "max_depth": 12,
+    "max_results": 40,
+    "timeout_ms": 400,
+}
+
+
+def normalize_query_filter(raw: dict | None) -> dict:
+    """Validate a `query_ui` filter and fill defaults. Raises ValueError.
+
+    The result is exactly what goes on the wire as `ax.query` filter fields.
+    """
+    raw = dict(raw or {})
+    unknown = set(raw) - {
+        "app_name",
+        "roles",
+        "text_contains",
+        "only_visible",
+        "only_interactive",
+        "max_depth",
+        "max_results",
+        "timeout_ms",
+    }
+    if unknown:
+        raise ValueError(f"unknown query_ui filter fields: {', '.join(sorted(unknown))}")
+    out: dict[str, Any] = {}
+    app_name = raw.get("app_name")
+    if app_name is not None:
+        if not isinstance(app_name, str) or not 1 <= len(app_name.strip()) <= 256:
+            raise ValueError("app_name must be a string of 1-256 chars")
+        out["app_name"] = app_name.strip()
+    roles = raw.get("roles")
+    if roles is not None:
+        if not isinstance(roles, (list, tuple)) or not roles:
+            raise ValueError("roles must be a non-empty list")
+        norm = []
+        for role in roles:
+            r = QUERY_ROLE_ALIASES.get(str(role).lower(), str(role).lower())
+            if r not in QUERY_ROLES:
+                raise ValueError(f"unknown role {role!r}; roles are: {', '.join(QUERY_ROLES)}")
+            if r not in norm:
+                norm.append(r)
+        out["roles"] = norm
+    text = raw.get("text_contains")
+    if text is not None:
+        if not isinstance(text, str) or not 1 <= len(text.strip()) <= MAX_TEXT:
+            raise ValueError(f"text_contains must be a string of 1-{MAX_TEXT} chars")
+        out["text_contains"] = text.strip()
+    for key in ("only_visible", "only_interactive"):
+        value = raw.get(key, QUERY_DEFAULTS[key])
+        if not isinstance(value, bool):
+            raise ValueError(f"{key} must be a boolean")
+        out[key] = value
+    for key, lo, hi in (("max_depth", 1, 32), ("max_results", 1, MAX_ELEMENTS), ("timeout_ms", 50, 5000)):
+        value = raw.get(key, QUERY_DEFAULTS[key])
+        if type(value) is not int or not lo <= value <= hi:
+            raise ValueError(f"{key} must be an integer {lo}-{hi}")
+        out[key] = value
+    return out
+
+
+def query_error_result(error: str) -> dict:
+    """A brain-synthesized `query_ui_result` for when no query ran."""
+    return {
+        "app_name": None,
+        "elements": [],
+        "elapsed_ms": 0.0,
+        "truncated": False,
+        "fallback_recommended": True,
+        "error": error,
+    }
+
+
+def parse_query_result(data: dict, filt: dict) -> dict:
+    """Clean an `ax.result` filtered answer into a `query_ui_result`.
+
+    App text is untrusted: names/values are one-line capped, roles/states/
+    actions must be in the protocol enums, bounds must be sane, and matches
+    outside the frame are dropped when only_visible was asked for. Raises
+    ValueError when the answer is malformed.
+    """
+    matches = data.get("matches")
+    if not isinstance(matches, list) or len(matches) > MAX_ELEMENTS:
+        raise ValueError("invalid query matches")
+    frame = data.get("frame")
+    fw = fh = None
+    if isinstance(frame, list) and len(frame) == 2 and all(_int(v) is not None and v > 0 for v in frame):
+        fw, fh = frame
+    roles = set(filt.get("roles") or QUERY_ROLES)
+    out = []
+    seen: set[int] = set()
+    for m in matches:
+        if not isinstance(m, dict):
+            raise ValueError("invalid query match")
+        mid, role = _int(m.get("id")), m.get("role")
+        bounds = m.get("bounds")
+        if mid is None or mid < 1 or mid in seen or role not in QUERY_ROLES or role not in roles:
+            continue
+        if not (isinstance(bounds, list) and len(bounds) == 4 and all(_int(v) is not None for v in bounds)):
+            continue
+        x, y, w, h = bounds
+        if w <= 0 or h <= 0:
+            continue
+        if filt.get("only_visible") and fw and not (0 <= x + w // 2 < fw and 0 <= y + h // 2 < fh):
+            continue  # not on the frame: the model cannot act on it
+        states = [s for s in m.get("states") or [] if s in QUERY_STATES]
+        actions = [a for a in m.get("supported_actions") or [] if a in QUERY_ACTIONS]
+        el: dict[str, Any] = {
+            "id": mid,
+            "role": role,
+            "bounds": [x, y, w, h],
+            "states": states or ["enabled"],
+            "supported_actions": actions,
+        }
+        for key in ("name", "value"):
+            v = _clean_text(m.get(key))
+            if v:
+                el[key] = v
+        seen.add(mid)
+        out.append(el)
+        if len(out) >= filt.get("max_results", QUERY_DEFAULTS["max_results"]):
+            break
+    elapsed = data.get("elapsed_ms")
+    result: dict[str, Any] = {
+        "app_name": _clean_text(data.get("app")),
+        "elements": out,
+        "elapsed_ms": float(elapsed) if isinstance(elapsed, (int, float)) and elapsed >= 0 else 0.0,
+        "truncated": data.get("truncated") is True or len(out) < len(matches),
+        "fallback_recommended": data.get("fallback_recommended") is True,
+    }
+    if fw:
+        result["frame"] = [fw, fh]
+    error = data.get("error")
+    if error in QUERY_ERRORS:
+        result["error"] = error
+        result["fallback_recommended"] = True
+    return result
+
+
+def query_lines(result: dict, space: str = "pixels") -> list[str]:
+    """Compact prompt lines for query matches: `#2 button "Search" @734,144`."""
+    frame = result.get("frame") or [0, 0]
+    out = []
+    for el in result.get("elements", []):
+        x, y, w, h = el["bounds"]
+        cx, cy = x + w // 2, y + h // 2
+        if space == "norm1000" and frame[0] and frame[1]:
+            cx, cy = round(cx * 1000 / frame[0]), round(cy * 1000 / frame[1])
+        line = f"#{el['id']} {el['role']}"
+        if el.get("name"):
+            line += " " + quote(el["name"][:PROMPT_VALUE_CHARS])
+        if el.get("value") and el["value"] != el.get("name"):
+            line += " = " + quote(el["value"][:PROMPT_VALUE_CHARS])
+        for state in ("disabled", "checked", "focused", "expanded"):
+            if state in el.get("states", []):
+                line += f" ({state})"
+        out.append(f"{line} @{cx},{cy}")
+    return out
+
+
 ACTIONABLE = {
     "AXButton",
     "AXCheckBox",
