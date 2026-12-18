@@ -21,7 +21,8 @@ use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::{Accessibility, AxAction, Capture, Frame};
 use freefall_client_core::privacy::{self, AxNode, CapturePlan, CaptureScope, TargetBinding, WindowInfo};
-use freefall_client_core::protocol::{AxElement, BrainEvent, DisplayInfo, Mode};
+use freefall_client_core::protocol::{AxElement, AxQuery, BrainEvent, DisplayInfo, Mode};
+use freefall_client_core::query;
 use freefall_client_core::safety::{Decision, InputArbiter};
 use freefall_client_core::transport::WsTransport;
 use freefall_client_core::{Client, ClientConfig};
@@ -425,4 +426,80 @@ fn drive_holds_are_tracked_released_and_kept_on_the_target() {
             .contains("off_target_window")
     );
     assert!(b.input.held().is_empty(), "nothing went down");
+}
+
+/// `query_ui` against the real UI Automation tree of the fixture app: the
+/// deterministic native filter must return exactly the matching control,
+/// never the password field or its secret, with no screenshot involved.
+#[test]
+fn filtered_query_ui_reads_the_real_uia_tree() {
+    if !enabled() {
+        return;
+    }
+    win::init().unwrap();
+    let fx = fixture();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let target = loop {
+        match win::find_target("freefall-fixture") {
+            Ok(t) => break t,
+            Err(e) if Instant::now() > deadline => panic!("{e}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    };
+    assert_eq!(target.pid, fx.pid);
+    let mut b = win::backends(Some(target), true).unwrap();
+    let bounds = b.capture.display_bounds(1).unwrap();
+    let scope = CaptureScope::Private {
+        display: 1,
+        binding: target,
+        name: "freefall-fixture".into(),
+    };
+    let plan = privacy::plan_capture(&scope, bounds, &b.capture.windows()).unwrap();
+    let frame = b.capture.grab(1, &plan).unwrap();
+    assert_eq!(frame.owner, Some(target));
+    let size = [frame.width, frame.height];
+    let tree = b.ax.tree(target, plan.region, size).unwrap();
+
+    let ask = |roles: &[&str], text: Option<&str>| {
+        let q = AxQuery {
+            query_id: "e2e".into(),
+            app: None,
+            app_name: Some("freefall-fixture".into()),
+            roles: Some(roles.iter().map(|r| r.to_string()).collect()),
+            text_contains: text.map(str::to_string),
+            only_visible: Some(true),
+            only_interactive: Some(true),
+            max_depth: Some(12),
+            max_results: Some(40),
+            timeout_ms: Some(400),
+        };
+        query::run_query(&tree, target, size, &q, Instant::now() + Duration::from_millis(400))
+    };
+
+    // Role + text filter: exactly the fixture's button, pressable, on-frame.
+    let out = ask(&["button"], Some("press"));
+    assert_eq!(out.matches.len(), 1, "{out:?}");
+    let m = &out.matches[0];
+    assert_eq!(m.role, "button");
+    assert_eq!(m.name.as_deref(), Some("Press me"));
+    assert!(m.supported_actions.iter().any(|a| a == "press"), "{m:?}");
+    assert!(m.states.iter().any(|s| s == "enabled"), "{m:?}");
+    assert!(m.bounds[2] > 0 && m.bounds[3] > 0, "{m:?}");
+    assert!(!out.fallback_recommended && out.error.is_none(), "{out:?}");
+
+    // Fields: only the Name field; the password field is never listed.
+    let out = ask(&["field"], None);
+    assert_eq!(out.matches.len(), 1, "{out:?}");
+    assert!(
+        !format!("{out:?}").contains(SECRET),
+        "the password secret leaked into query results: {out:?}"
+    );
+
+    // The secret is not even findable by text search.
+    let out = ask(&["field", "button"], Some(SECRET));
+    assert!(out.matches.is_empty(), "{out:?}");
+
+    // A targeted miss in a rich tree is an empty answer, not a fallback.
+    let out = ask(&["button"], Some("no such button"));
+    assert!(out.matches.is_empty() && !out.fallback_recommended, "{out:?}");
 }

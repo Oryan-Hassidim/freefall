@@ -1,0 +1,257 @@
+"""Filtered accessibility queries (`query_ui`): filter validation, result
+cleaning, the session bridge, command lines, and the planner's text-only
+turn (no screenshot, no full table) with screenshot fallback."""
+
+import asyncio
+
+import pytest
+
+from freefall.act.executor import Executor
+from freefall.act.quartz import DryRunBackend
+from freefall.brain import Brain, BrainConfig
+from freefall.capture.ring import FrameRing
+from freefall.clock import SessionClock
+from freefall.commands import Command, Rejected, parse_line
+from freefall.decide.fake import FakeDecider
+from freefall.elements import normalize_query_filter, parse_query_result, query_lines
+from freefall.providers.fake import FakeProvider
+from freefall.safety.gate import SafetyGate
+from freefall.safety.killswitch import KillSwitch
+from freefall.server.session import Session
+from freefall.types import DisplayGeometry, Frame
+
+DISPLAY = DisplayGeometry(1, 0, 0, 1512, 982, 2.0)
+MATCH = {
+    "id": 1,
+    "role": "button",
+    "name": "Search",
+    "bounds": [700, 130, 68, 28],
+    "states": ["enabled", "visible"],
+    "supported_actions": ["press", "focus"],
+}
+
+
+def result(elements=None, **kw):
+    return {
+        "app_name": "FixtureApp",
+        "elements": [dict(MATCH)] if elements is None else elements,
+        "elapsed_ms": 5.0,
+        "truncated": False,
+        "fallback_recommended": False,
+        "frame": [1280, 800],
+        **kw,
+    }
+
+
+# ------------------------------------------------------------------ filter
+def test_filter_defaults_and_aliases():
+    filt = normalize_query_filter({"roles": ["text_field", "menu_item", "button"]})
+    assert filt["roles"] == ["field", "menuitem", "button"]
+    assert filt["only_visible"] is True and filt["only_interactive"] is True
+    assert filt["max_depth"] == 12 and filt["max_results"] == 40 and filt["timeout_ms"] == 400
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        {"roles": ["widget"]},
+        {"roles": []},
+        {"max_results": 0},
+        {"max_results": 151},
+        {"max_depth": 99},
+        {"timeout_ms": 10},
+        {"only_visible": "yes"},
+        {"text_contains": ""},
+        {"app_name": ""},
+        {"bogus": 1},
+    ],
+)
+def test_filter_rejects_bad_values(raw):
+    with pytest.raises(ValueError):
+        normalize_query_filter(raw)
+
+
+# ------------------------------------------------------------------ result
+def test_parse_result_cleans_and_drops_off_frame():
+    filt = normalize_query_filter({"roles": ["button"]})
+    data = {
+        "app": "FixtureApp",
+        "frame": [1280, 800],
+        "matches": [
+            MATCH,
+            {**MATCH, "id": 2, "role": "field"},  # not a requested role
+            {**MATCH, "id": 3, "bounds": [5000, 130, 68, 28]},  # centre off frame
+            {**MATCH, "id": 4, "name": "x" * 500, "value": "y" * 500, "states": ["enabled", "bogus"]},
+        ],
+        "elapsed_ms": 12.5,
+        "truncated": False,
+        "fallback_recommended": False,
+    }
+    out = parse_query_result(data, filt)
+    assert [e["id"] for e in out["elements"]] == [1, 4]
+    assert len(out["elements"][1]["name"]) == 200 and len(out["elements"][1]["value"]) == 200
+    assert out["elements"][1]["states"] == ["enabled"]
+    assert out["app_name"] == "FixtureApp" and out["elapsed_ms"] == 12.5
+    assert query_lines(out) == ['#1 button "Search" @734,144', f'#4 button "{"x" * 60}" = "{"y" * 60}" @734,144']
+
+
+def test_parse_result_error_forces_fallback():
+    out = parse_query_result(
+        {"app": None, "matches": [], "error": "app_mismatch", "fallback_recommended": False},
+        normalize_query_filter({}),
+    )
+    assert out["error"] == "app_mismatch" and out["fallback_recommended"] is True
+    assert out["app_name"] is None
+
+
+# ------------------------------------------------------------------ commands
+def test_query_ui_and_screenshot_lines():
+    cmd = parse_line('query_ui roles=button,field text="search now" max=10')
+    assert isinstance(cmd, Command) and cmd.verb == "query_ui"
+    assert cmd.args["filter"] == {"roles": ["button", "field"], "text_contains": "search now", "max_results": 10}
+    cmd = parse_line("query_ui all")
+    assert cmd.args["filter"] == {"only_interactive": False}
+    assert parse_line("screenshot").verb == "screenshot"
+    assert isinstance(parse_line("screenshot now"), Rejected)
+    assert isinstance(parse_line("query_ui bogus=1"), Rejected)
+
+
+# ------------------------------------------------------------------ session
+def make_session(reply, *, target="FixtureApp", caps=("ax.query", "ax.query.filtered")):
+    s = object.__new__(Session)
+    s.target_app = target
+    s.local = False
+    s.capabilities = set(caps)
+    sent = {}
+
+    async def request(key, kind, timeout, **data):
+        sent.update(kind=kind, timeout=timeout, data=data)
+        return reply
+
+    s.request = request
+    return s, sent
+
+
+def test_session_query_ui_sends_filter_and_cleans_reply():
+    reply = {
+        "query_id": "ax_x",
+        "app": "FixtureApp",
+        "elements": [],
+        "matches": [MATCH],
+        "frame": [1280, 800],
+        "elapsed_ms": 3.0,
+        "truncated": False,
+        "fallback_recommended": False,
+    }
+    s, sent = make_session(reply)
+    out = asyncio.run(s.query_ui({"roles": ["button"], "text_contains": "search"}))
+    assert sent["kind"] == "ax.query"
+    assert sent["data"]["roles"] == ["button"] and sent["data"]["text_contains"] == "search"
+    assert "app_name" not in sent["data"]  # absent, never null
+    assert out["elements"][0]["name"] == "Search" and out["app_name"] == "FixtureApp"
+
+
+def test_session_query_ui_unsupported_without_capability_or_target():
+    s, sent = make_session(None, caps=("ax.query",))
+    out = asyncio.run(s.query_ui({}))
+    assert out["error"] == "unsupported" and out["fallback_recommended"] is True and not sent
+    s, sent = make_session(None, target=None)
+    out = asyncio.run(s.query_ui({}))
+    assert out["error"] == "no_target_app" and not sent
+
+
+def test_session_query_ui_unfiltered_answer_is_discarded():
+    # An old client ignores the filter fields and answers with elements.
+    s, _ = make_session({"query_id": "ax_x", "app": "FixtureApp", "elements": [{"role": "button"}]})
+    out = asyncio.run(s.query_ui({}))
+    assert out["error"] == "unsupported" and out["elements"] == []
+
+
+def test_session_query_ui_timeout():
+    s, _ = make_session(None)
+    out = asyncio.run(s.query_ui({"timeout_ms": 100}))
+    assert out["error"] == "ax_timeout" and out["fallback_recommended"] is True
+
+
+# ------------------------------------------------------------------ planner
+def make_brain(script, query_ui):
+    clock = SessionClock()
+    ring = FrameRing()
+    ring.push(Frame(b"\xff\xd8jpeg", 1280, 800, clock.now(), display=DISPLAY))
+    ks = KillSwitch()
+    provider = FakeProvider(script=script, chunk=50)
+    decider = FakeDecider({"risk": 0, "step_done": 0.9})
+    brain = Brain(
+        provider=provider,
+        decider=decider,
+        ring=ring,
+        executor=Executor(DryRunBackend(), clock, ks),
+        gate=SafetyGate(decider),
+        clock=clock,
+        killswitch=ks,
+        config=BrainConfig(max_turns=4, verify_done=False),
+        printer=lambda msg: None,
+        query_ui=query_ui,
+    )
+    return brain, provider
+
+
+def test_planner_turn_is_text_only_when_query_succeeds():
+    seen_filters = []
+
+    async def query_ui(filt):
+        seen_filters.append(filt)
+        return result()
+
+    brain, provider = make_brain(['click 734 144\ndone "ok"\n'], query_ui)
+    out = asyncio.run(brain.run("click search"))
+    assert out.status == "done"
+    assert provider.calls[0]["images"] == 0  # no screenshot sent
+    ctx = provider.calls[0]["messages"][1].content
+    assert "Accessibility query result (no screenshot this turn)" in ctx
+    assert '#1 button "Search" @734,144' in ctx
+    assert "NO screenshot" in provider.calls[0]["messages"][0].content
+    assert seen_filters == [{}]
+
+
+def test_planner_falls_back_to_screenshot_when_query_recommends_it():
+    async def query_ui(filt):
+        return result(elements=[], fallback_recommended=True, error="ax_unavailable")
+
+    brain, provider = make_brain(['done "ok"\n'], query_ui)
+    out = asyncio.run(brain.run("look at the canvas"))
+    assert out.status == "done"
+    assert provider.calls[0]["images"] == 1
+    ctx = provider.calls[0]["messages"][1].content
+    assert ctx.startswith("Task:") and "Screenshot:" in ctx
+    assert "Accessibility query unavailable (ax_unavailable)" in ctx
+
+
+def test_planner_query_ui_line_narrows_next_turn_and_screenshot_line_forces_vision():
+    seen_filters = []
+
+    async def query_ui(filt):
+        seen_filters.append(filt)
+        return result()
+
+    script = ['query_ui roles=field text="search"\n', "screenshot\n", 'done "ok"\n']
+    brain, provider = make_brain(script, query_ui)
+    out = asyncio.run(brain.run("find the search field"))
+    assert out.status == "done"
+    assert [c["images"] for c in provider.calls] == [0, 0, 1]
+    assert seen_filters[1] == {"roles": ["field"], "text_contains": "search"}
+
+
+def test_text_only_click_into_field_names_focus_for_typing():
+    # The gate's hit test uses the query matches on a text-only turn: a
+    # click into a field names the focus, so spaced typing after it does
+    # not ask as unknown-focus (the private-background demo regression).
+    field = dict(MATCH, role="field", name="Message", bounds=[540, 340, 200, 40])
+
+    async def query_ui(filt):
+        return result(elements=[field])
+
+    brain, provider = make_brain(['click 640 360\ntype "hello from Freefall"\ndone "ok"\n'], query_ui)
+    out = asyncio.run(brain.run("type a message"))
+    assert out.status == "done"
+    assert provider.calls[0]["images"] == 0

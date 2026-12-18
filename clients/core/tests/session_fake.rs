@@ -209,6 +209,45 @@ fn confirmations_are_denied_and_queries_never_read_other_apps() {
 }
 
 #[test]
+fn filtered_query_answers_matches_and_app_name_is_an_assertion() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    h.tree.borrow_mut().extend([
+        button("Search", [600, 300, 80, 30], true),
+        button("Cancel", [100, 100, 80, 30], true),
+    ]);
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    brain.expect("ax.elements");
+    brain.say(
+        "ax.query",
+        json!({"query_id": "q1", "app_name": "FixtureApp", "roles": ["button"],
+               "text_contains": "search", "only_visible": true, "only_interactive": true,
+               "max_depth": 12, "max_results": 40, "timeout_ms": 400}),
+    );
+    c.pump(T).unwrap();
+    let res = brain.expect("ax.result");
+    assert_eq!(res["app"], json!("FixtureApp"));
+    assert_eq!(res["elements"], json!([]));
+    assert_eq!(res["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(res["matches"][0]["name"], json!("Search"));
+    assert_eq!(res["matches"][0]["role"], json!("button"));
+    assert_eq!(res["fallback_recommended"], json!(false));
+    // A mismatched app_name reads nothing and names no other app.
+    let reads = h.ax_reads.borrow().len();
+    brain.say(
+        "ax.query",
+        json!({"query_id": "q2", "app_name": "OtherApp", "only_visible": true}),
+    );
+    c.pump(T).unwrap();
+    let res = brain.expect("ax.result");
+    assert_eq!(res["error"], json!("app_mismatch"));
+    assert_eq!(res["app"], json!(null));
+    assert_eq!(res["matches"], json!([]));
+    assert_eq!(h.ax_reads.borrow().len(), reads);
+}
+
+#[test]
 fn private_background_session_acts_on_the_target_without_the_pointer() {
     let (mut c, mut brain, h) = session(Mode::Background, true);
     h.tree.borrow_mut().extend([

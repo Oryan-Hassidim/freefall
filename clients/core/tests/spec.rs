@@ -197,7 +197,21 @@ fn client_payloads_fit_the_spec() {
             query_id: "q".into(),
             app: None,
             elements: els,
+            windows: None,
             frame: Some([10, 10]),
+            matches: Some(vec![AxQueryElement {
+                id: 1,
+                role: "button".into(),
+                name: Some("Search".into()),
+                value: None,
+                bounds: [1, 2, 3, 4],
+                states: vec!["enabled".into(), "visible".into()],
+                supported_actions: vec!["press".into()],
+            }]),
+            elapsed_ms: Some(1.5),
+            truncated: Some(false),
+            fallback_recommended: Some(false),
+            error: None,
         },
     );
     assert_eq!(serde_json::to_value(NackScope::UserInput).unwrap(), json!("user-input"));

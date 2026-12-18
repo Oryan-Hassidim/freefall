@@ -175,6 +175,7 @@ fn client_payloads_round_trip_with_every_field() {
     check::<LiveStart>(&s, "LiveStart");
     check::<AxElement>(&s, "AXElement");
     check::<AxElements>(&s, "AXElements");
+    check::<AxQueryElement>(&s, "AXQueryElement");
     check::<AxResult>(&s, "AXResult");
     check::<MemorySet>(&s, "MemorySet");
     check::<RoutinesSet>(&s, "RoutinesSet");
@@ -193,6 +194,7 @@ fn brain_payloads_round_trip_with_every_field() {
     check::<LiveState>(&s, "LiveState");
     check::<LiveTranscript>(&s, "LiveTranscript");
     check::<LiveActivity>(&s, "LiveActivity");
+    check::<freefall_protocol::AxQuery>(&s, "AXQuery");
 }
 
 #[test]

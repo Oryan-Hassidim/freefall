@@ -112,6 +112,31 @@ def test_bad_frames_are_rejected():
         )
     )
     assert errors({"type": "unknown.event", "data": {}})
+    # Filtered ax.query: unknown role, out-of-range caps, unknown fields.
+    assert errors(envelope("ax.query", {"query_id": "q", "roles": ["widget"]}))
+    assert errors(envelope("ax.query", {"query_id": "q", "max_results": 0}))
+    assert errors(envelope("ax.query", {"query_id": "q", "max_results": 151}))
+    assert errors(envelope("ax.query", {"query_id": "q", "timeout_ms": 10}))
+    assert errors(
+        envelope(
+            "ax.result",
+            {
+                "query_id": "q",
+                "elements": [],
+                "matches": [
+                    {
+                        "id": 1,
+                        "role": "button",
+                        "bounds": [0, 0, 10, 10],
+                        "states": ["enabled"],
+                        "supported_actions": ["press"],
+                        "extra": True,
+                    }
+                ],
+            },
+        )
+    )
+    assert errors(envelope("ax.result", {"query_id": "q", "elements": [], "matches": [], "error": "bogus"}))
 
 
 def test_media_header_and_modes_match_the_brain():
