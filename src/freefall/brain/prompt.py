@@ -226,6 +226,7 @@ Roles: button checkbox radio menuitem menubutton popupbutton link disclosure tab
 You may write up to 3 query_ui lines in one reply; all of them run before the next turn and their results come back together, labelled by query.
 screenshot                                  (next turn gets a screenshot; use it when the task is visual: canvas, images, games, custom-drawn UI, or the element list does not show what you need)
 - Prefer query_ui over screenshot whenever you are looking for a control or text. A screenshot turn also lists the full element table, where press #N / type #N / focus #N work; on a query turn #N is only a list number, so click its @X,Y centre instead.
+- The default list is interactive elements only, so headings, labels and body text are usually missing. When the task is to read or report page content, query for it narrowly first: text="..." also searches non-interactive text (headings, labels, cells), and up to 3 targeted queries can run in one reply. Do not use a bare query_ui all on a large page; reach for screenshot only when targeted queries cannot show it.
 """
 
 

@@ -74,7 +74,7 @@ query. Presence of any filter field makes it a filtered query.
 | `roles` | string[] | all | Normalized roles to keep (enum below). |
 | `text_contains` | string | — | Case-insensitive substring over name/label/value. |
 | `only_visible` | bool | `true` | Native visible state and centre inside the frame. |
-| `only_interactive` | bool | `true` | Has a supported action or is focusable/text-entry. |
+| `only_interactive` | bool | `true` | Has a supported action or is focusable/text-entry. When `text_contains` is set and this is omitted, the brain defaults it to `false`: searching for text searches headings, labels and cells too. |
 | `max_depth` | int 1–32 | `24` | Traversal depth cap (window roots are depth 0). |
 | `max_results` | int 1–150 | `40` | Match cap; hitting it sets `truncated`. |
 | `timeout_ms` | int 50–5000 | `700` | Client walk deadline. |

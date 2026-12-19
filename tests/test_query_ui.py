@@ -437,21 +437,29 @@ def test_rejected_line_feedback_on_text_only_turn_names_query_not_screenshot():
     assert "new screenshot" not in ctx
 
 
-def test_ax_timeout_retries_once_before_screenshot_fallback():
+def test_ax_timeout_retries_before_screenshot_fallback():
     # Hands-on Wikipedia run: the pre-query timed out while the page was
     # navigating and the turn fell back to a screenshot, twice. A timeout
     # is transient (client mid-capture / app mid-navigation), so the brain
-    # retries the same filter once before paying for a screenshot turn.
+    # retries the same filter before paying for a screenshot turn.
     calls = []
 
     async def query_ui(filt):
         calls.append(filt)
-        if len(calls) == 1:
+        if len(calls) <= 2:
             return {"elements": [], "error": "ax_timeout", "fallback_recommended": True}
         return result()
 
     brain, provider = make_brain(['done "ok"\n'], query_ui)
     out = asyncio.run(brain.run("find the article"))
     assert out.status == "done"
-    assert len(calls) == 2
+    assert len(calls) == 3
     assert [c["images"] for c in provider.calls] == [0]
+
+
+def test_text_search_includes_non_interactive_by_default():
+    # Reading page content: `query_ui text="Born"` must find the infobox
+    # cell without the planner remembering `all`; explicit wins.
+    assert normalize_query_filter({"text_contains": "Born"})["only_interactive"] is False
+    assert normalize_query_filter({"text_contains": "Born", "only_interactive": True})["only_interactive"] is True
+    assert normalize_query_filter({})["only_interactive"] is True

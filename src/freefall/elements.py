@@ -136,6 +136,12 @@ def normalize_query_filter(raw: dict | None) -> dict:
         if not isinstance(value, bool):
             raise ValueError(f"{key} must be a boolean")
         out[key] = value
+    if "text_contains" in out and "only_interactive" not in raw:
+        # Searching for text means searching labels, headings and cells too,
+        # not only controls: `query_ui text="Born"` must find the infobox
+        # cell without the planner remembering to add `all`. An explicit
+        # only_interactive still wins.
+        out["only_interactive"] = False
     for key, lo, hi in (("max_depth", 1, 32), ("max_results", 1, MAX_ELEMENTS), ("timeout_ms", 50, 5000)):
         value = raw.get(key, QUERY_DEFAULTS[key])
         if type(value) is not int or not lo <= value <= hi:
