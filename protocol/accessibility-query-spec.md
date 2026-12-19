@@ -75,9 +75,9 @@ query. Presence of any filter field makes it a filtered query.
 | `text_contains` | string | — | Case-insensitive substring over name/label/value. |
 | `only_visible` | bool | `true` | Native visible state and centre inside the frame. |
 | `only_interactive` | bool | `true` | Has a supported action or is focusable/text-entry. |
-| `max_depth` | int 1–32 | `12` | Traversal depth cap (window roots are depth 0). |
+| `max_depth` | int 1–32 | `24` | Traversal depth cap (window roots are depth 0). |
 | `max_results` | int 1–150 | `40` | Match cap; hitting it sets `truncated`. |
-| `timeout_ms` | int 50–5000 | `400` | Client walk deadline. |
+| `timeout_ms` | int 50–5000 | `700` | Client walk deadline. |
 
 Normalized roles: `button`, `checkbox`, `radio`, `menuitem`, `menubutton`,
 `popupbutton`, `link`, `disclosure`, `tab`, `field`, `textarea`,
@@ -85,8 +85,21 @@ Normalized roles: `button`, `checkbox`, `radio`, `menuitem`, `menubutton`,
 `colorwell`, `text`, `image`, `window`, `group`, `document`, `terminal`,
 `other`. macOS raw AX roles map down to these (`AXButton` → `button`,
 `AXTextField` → `field`, …); Windows/Linux already emit normalized roles.
-Brain-facing tools accept the aliases `text_field` → `field` and
-`menu_item` → `menuitem`. Unfiltered `ax.query` and `ax.elements` keep
+Brain-facing tools accept the aliases `text_field`/`textbox`/`text_box`/
+`input` → `field`, `searchbox`/`search_field` → `searchfield`,
+`menu_item` → `menuitem`, and `list_item` → `cell`, canonicalized and
+deduplicated before the wire; unknown roles are still rejected.
+
+The depth and timeout defaults come from real Windows verification:
+Chromium/Edge nests page controls deeper than 12 levels (a Wikipedia
+search box was missed at depth 12 and found in the deeper tree), while
+the provider call that materializes the subtree dominates walk cost and
+client-side conversion/filtering is negligible, so depth 24 costs little
+and `max_results` still caps what reaches the model. The 700 ms deadline
+(plus brain wait headroom) absorbs provider spikes and synchronous
+capture ticks that previously forced screenshot fallback.
+
+Unfiltered `ax.query` and `ax.elements` keep
 sending platform roles exactly as today; normalization applies only to
 filtered results.
 
@@ -226,6 +239,16 @@ flow, when the session is target-bound and the client advertises
 4. The planner can narrow with a `query_ui` command line
    (`query_ui roles=button,field text="search"`), which runs natively and
    feeds only the new filtered result into the next turn, still text-only.
+   Up to 3 `query_ui` lines in one reply queue and run sequentially
+   before the next turn; their matches merge into one text-only turn,
+   labelled by the filter that produced each group (ids renumber across
+   groups), and the turn falls back to a screenshot only when no queued
+   query produced usable matches. (On Word the planner asked for ribbon
+   tabs and Bold in one reply; a single pending filter silently dropped
+   the first.) Role spellings the planner naturally writes — `searchbox`,
+   `search_field`, `textbox`, `text_box`, `input` — canonicalize to
+   `searchfield`/`field` in both line parsers instead of rejecting the
+   line and burning the turn; the prompt lists the protocol roles.
    It can also emit `screenshot` when the task is inherently visual
    (canvas, images, games, custom-drawn UI), forcing a vision turn next.
 5. Actions from a text-only turn use coordinates (match bounds centres) or
@@ -245,7 +268,9 @@ Telemetry: each query logs a local JSONL `query_ui` event (turn, elapsed,
 match count, truncated, fallback, error, whether a screenshot was sent).
 Query text and element names are not logged: the event carries counts
 only, the logged turn context replaces the match lines with their count,
-and confirmed `query_ui` lines have their `text=` redacted. (The rest of
+and confirmed `query_ui` lines have their `text=` redacted — including
+rejected-line feedback embedded in the logged context, which once leaked
+the raw query text there. (The rest of
 the logged context follows the existing run-log rules, as on screenshot
 turns.) Replay tolerates the new event type like other timing events.
 

@@ -66,16 +66,25 @@ QUERY_ROLES = (
     "terminal",
     "other",
 )
-QUERY_ROLE_ALIASES = {"text_field": "field", "menu_item": "menuitem", "list_item": "cell"}
+QUERY_ROLE_ALIASES = {
+    "text_field": "field",
+    "textbox": "field",
+    "text_box": "field",
+    "input": "field",
+    "searchbox": "searchfield",
+    "search_field": "searchfield",
+    "menu_item": "menuitem",
+    "list_item": "cell",
+}
 QUERY_STATES = {"enabled", "disabled", "focused", "selected", "checked", "expanded", "visible"}
 QUERY_ACTIONS = {"press", "focus", "set_value", "increment", "decrement", "show_menu"}
 QUERY_ERRORS = {"app_mismatch", "no_target_app", "ax_unavailable", "ax_timeout", "unsupported"}
 QUERY_DEFAULTS = {
     "only_visible": True,
     "only_interactive": True,
-    "max_depth": 12,
+    "max_depth": 24,
     "max_results": 40,
-    "timeout_ms": 400,
+    "timeout_ms": 700,
 }
 
 

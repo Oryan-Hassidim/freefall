@@ -1583,7 +1583,7 @@ class Session:
             return query_error_result("unsupported")
         key = "ax_" + uuid.uuid4().hex
         data = {k: v for k, v in filt.items() if v is not None}
-        reply = await self.request(key, "ax.query", filt["timeout_ms"] / 1000 + 0.5, query_id=key, **data)
+        reply = await self.request(key, "ax.query", filt["timeout_ms"] / 1000 + 0.8, query_id=key, **data)
         if not reply:
             return query_error_result("ax_timeout")
         if "matches" not in reply:

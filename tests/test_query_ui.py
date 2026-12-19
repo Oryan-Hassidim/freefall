@@ -48,7 +48,7 @@ def test_filter_defaults_and_aliases():
     filt = normalize_query_filter({"roles": ["text_field", "menu_item", "button"]})
     assert filt["roles"] == ["field", "menuitem", "button"]
     assert filt["only_visible"] is True and filt["only_interactive"] is True
-    assert filt["max_depth"] == 12 and filt["max_results"] == 40 and filt["timeout_ms"] == 400
+    assert filt["max_depth"] == 24 and filt["max_results"] == 40 and filt["timeout_ms"] == 700
 
 
 @pytest.mark.parametrize(
@@ -360,3 +360,55 @@ def test_query_names_and_text_are_not_logged():
     assert contexts and all("Search" not in c or "names not logged" in c for c in contexts[:1])
     assert all("secret search" not in c for c in contexts)
     assert any("<redacted>" in c for c in contexts[1:])
+
+
+def test_filter_role_aliases_from_planner_vocabulary():
+    # Edge verification: the planner wrote searchbox/textbox and burned a
+    # whole turn on the rejection. HTML/ARIA spellings canonicalize.
+    filt = normalize_query_filter({"roles": ["searchbox", "textbox", "input", "search_field", "field"]})
+    assert filt["roles"] == ["searchfield", "field"]
+    assert parse_line("query_ui roles=searchbox,textbox").args["filter"] == {"roles": ["searchfield", "field"]}
+
+
+def test_multiple_query_ui_lines_queue_and_merge():
+    # Word verification: the planner emitted two query_ui lines in one
+    # reply (tabs + Bold); the second silently overwrote the first.
+    seen = []
+
+    async def query_ui(filt):
+        seen.append(filt)
+        if filt.get("roles") == ["tab"]:
+            return result(elements=[dict(MATCH, role="tab", name="Home")])
+        if filt.get("text_contains"):
+            return result(elements=[dict(MATCH, name="Bold")])
+        return result()
+
+    script = ['query_ui roles=tab\nquery_ui text="Bold"\n', 'done "ok"\n']
+    brain, provider = make_brain(script, query_ui)
+    out = asyncio.run(brain.run("find tabs and Bold"))
+    assert out.status == "done"
+    assert seen[1:] == [{"roles": ["tab"]}, {"text_contains": "Bold"}]
+    assert provider.calls[1]["images"] == 0
+    ctx = provider.calls[1]["messages"][1].content
+    assert "-- query roles=tab --" in ctx and '#1 tab "Home"' in ctx
+    assert "-- query text='Bold' --" in ctx and '#2 button "Bold"' in ctx
+
+
+def test_rejected_query_text_is_not_logged_in_feedback():
+    # Edge verification: rejected-line feedback embedded the raw query
+    # text in the next turn's logged context.
+    secret = "\u05e1\u05d5\u05d3"  # Hebrew query text, as in the report
+
+    async def query_ui(filt):
+        return result()
+
+    script = [f'query_ui roles=bogus text="{secret}"\n', 'done "ok"\n']
+    brain, provider = make_brain(script, query_ui)
+    events = []
+    brain._log = lambda kind, **kw: events.append((kind, kw))
+    out = asyncio.run(brain.run("find it"))
+    assert out.status == "done"
+    logged = [str(kw) for _kind, kw in events]
+    assert logged and all(secret not in entry for entry in logged)
+    contexts = [kw["context"] for kind, kw in events if kind == "turn" and "context" in kw]
+    assert any("text=<redacted>" in c for c in contexts)

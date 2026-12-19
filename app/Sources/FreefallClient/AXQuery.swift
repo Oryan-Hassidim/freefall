@@ -89,7 +89,7 @@ public enum AXFilteredQuery {
             return out
         }
         out.app = app.localizedName
-        let timeoutMs = min(max(q.timeout_ms ?? 400, 50), 5000)
+        let timeoutMs = min(max(q.timeout_ms ?? 700, 50), 5000)
         let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000)
         // One lazy-tree retry (Chromium/Electron build their tree on first
         // touch) when the first walk finds nothing to act on.
@@ -111,7 +111,7 @@ public enum AXFilteredQuery {
         var out = Outcome(app: app.localizedName)
         let onlyVisible = q.only_visible ?? true
         let onlyInteractive = q.only_interactive ?? true
-        let maxDepth = min(max(q.max_depth ?? 12, 1), 32)
+        let maxDepth = min(max(q.max_depth ?? 24, 1), 32)
         let maxResults = min(max(q.max_results ?? 40, 1), 150)
         let needle = q.text_contains?.lowercased()
         let root = AXNode.application(pid: app.processIdentifier)

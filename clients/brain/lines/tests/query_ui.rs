@@ -56,3 +56,30 @@ fn query_ui_validation_and_prose() {
     }
     assert!(parse("Screenshot shows the login dialog").is_none());
 }
+
+#[test]
+fn query_ui_role_aliases_normalize_dedup_and_still_reject_unknown() {
+    let Some(Parsed::Command(c)) = parse("query_ui roles=searchbox,textbox") else {
+        panic!("expected a command");
+    };
+    assert_eq!(c.args["filter"], json!({"roles": ["searchfield", "field"]}));
+
+    let Some(Parsed::Command(c)) = parse("query_ui roles=text_field,search_field,menu_item,list_item") else {
+        panic!("expected a command");
+    };
+    assert_eq!(
+        c.args["filter"],
+        json!({"roles": ["field", "searchfield", "menuitem", "cell"]})
+    );
+
+    let Some(Parsed::Command(c)) = parse("query_ui roles=field,textbox,SEARCHBOX,search_field") else {
+        panic!("expected a command");
+    };
+    assert_eq!(c.args["filter"], json!({"roles": ["field", "searchfield"]}));
+
+    let Some(Parsed::Rejected(r)) = parse("query_ui roles=searchbox,widget") else {
+        panic!("expected rejection");
+    };
+    assert!(r.reason.contains("widget"), "{}", r.reason);
+    assert!(!r.reason.contains("searchbox"), "{}", r.reason);
+}

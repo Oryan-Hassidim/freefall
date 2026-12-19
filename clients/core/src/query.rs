@@ -153,7 +153,7 @@ pub fn run_query(
 ) -> QueryOutcome {
     let only_visible = q.only_visible.unwrap_or(true);
     let only_interactive = q.only_interactive.unwrap_or(true);
-    let max_depth = (q.max_depth.unwrap_or(12) as usize).min(32);
+    let max_depth = (q.max_depth.unwrap_or(24) as usize).min(32);
     let max_results = (q.max_results.unwrap_or(40) as usize).clamp(1, 150);
     let needle = q.text_contains.as_deref().map(|t| t.to_lowercase());
     let mut matches: Vec<AxQueryElement> = Vec::new();

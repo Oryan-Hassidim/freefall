@@ -379,6 +379,31 @@ def _redact_query_text(text: str) -> str:
     return re.sub(r'(query_ui[^\n]*?\btext=)("[^"]*"|' + "'[^']*'" + r"|\S+)", r"\1<redacted>", text)
 
 
+def _labeled_query_lines(groups: list[tuple[dict, dict]], space: str) -> list[str]:
+    """Match lines for one or more queued queries. With several queries,
+    each group is headed by the filter that produced it, so the planner
+    can tell its tabs answer from its Bold answer; ids run across groups."""
+    out: list[str] = []
+    offset = 0
+    for filt, res in groups:
+        if len(groups) > 1:
+            bits = []
+            if filt.get("roles"):
+                bits.append("roles=" + ",".join(filt["roles"]))
+            if filt.get("text_contains"):
+                bits.append(f"text={filt['text_contains']!r}")
+            if filt.get("only_interactive") is False:
+                bits.append("all")
+            out.append(f"-- query {' '.join(bits) or 'default'} --")
+        renumbered = {
+            **res,
+            "elements": [{**el, "id": offset + i + 1} for i, el in enumerate(res.get("elements") or [])],
+        }
+        out.extend(query_lines(renumbered, space))
+        offset += len(res.get("elements") or [])
+    return out
+
+
 class Brain:
     # A mutating line, or a line a `point` returns, that is denied, declined
     # or fails stops the run (public #296): the lines after it were planned
@@ -450,8 +475,9 @@ class Brain:
         # this session cannot query (no bound target / old client). When it
         # succeeds, the turn is text-only: no screenshot, no full table.
         self.query_ui = query_ui
-        self._query_filter: dict | None = None  # planner's targeted filter for next turn
+        self._query_filters: list[dict] = []  # planner's targeted filters for next turn (queued, max 3)
         self._force_screenshot = False  # planner asked for a visual turn
+        self._query_groups: list[tuple[dict, dict]] = []  # usable (filter, result) pairs this turn
         self._query_matches: list[dict] = []  # this turn's query matches, for the gate's hit test
         # Where the pointer and keyboard focus will be once the lines assessed
         # so far have run (safety gate targets, `_plan`), and where the
@@ -1386,7 +1412,7 @@ class Brain:
             timing.dispatched_t = self.clock.now()
             if cmd.verb == "screenshot":
                 self._force_screenshot = True
-                self._query_filter = None
+                self._query_filters = []
                 timing.extra["verdict"] = "allow"
                 self.confirmed.append(f"{cmd.as_written} (ok)")
                 self.feedback.append("Next turn gets a screenshot.")
@@ -1399,7 +1425,13 @@ class Brain:
                     "with native filtering); use the screenshot and element table."
                 )
             else:
-                self._query_filter = cmd.args.get("filter") or {}
+                if len(self._query_filters) >= 3:
+                    timing.extra["verdict"] = "deny"
+                    self.confirmed.append(f"{cmd.as_written} (error: at most 3 query_ui lines per turn)")
+                    self.feedback.append("At most 3 query_ui lines run per turn; the extra line was dropped.")
+                    self._finish_timing(timing)
+                    return
+                self._query_filters.append(cmd.args.get("filter") or {})
                 self._force_screenshot = False
                 timing.extra["verdict"] = "allow"
                 self.confirmed.append(f"{cmd.as_written} (ok)")
@@ -1789,43 +1821,68 @@ class Brain:
                 self._force_screenshot = False
                 self._log("query_ui", turn=turn, skipped="screenshot_requested", screenshot_sent=True)
             else:
-                filt = self._query_filter or {}
-                self._query_filter = None
-                try:
-                    query_result = await self.query_ui(filt)
-                except Exception as exc:  # a failed query falls back to vision
-                    self._log("query_ui", turn=turn, error=type(exc).__name__, screenshot_sent=True)
-                    self.feedback.append(
-                        f"Accessibility query failed ({type(exc).__name__}); this turn has a screenshot instead."
-                    )
-                    query_result = None
-                if query_result is not None:
-                    # Bounds are frame pixels by spec; fill the frame size
-                    # so norm1000 centres convert even if a client omitted it.
-                    query_result.setdefault("frame", [frame.width, frame.height])
-                    text_only = bool(
-                        query_result.get("elements")
-                        and not query_result.get("error")
-                        and not query_result.get("fallback_recommended")
-                    )
+                # Queued planner filters run sequentially (usually one; up
+                # to 3 when the planner asked several questions at once, as
+                # it did on Word: tabs + Bold). Results merge into one
+                # text-only turn, labelled per query; the turn falls back
+                # to a screenshot only when no query produced usable matches.
+                filters = self._query_filters or [{}]
+                self._query_filters = []
+                results: list[tuple[dict, dict]] = []
+                for filt in filters:
+                    try:
+                        res = await self.query_ui(filt)
+                    except Exception as exc:  # a failed query falls back to vision
+                        self._log("query_ui", turn=turn, error=type(exc).__name__, screenshot_sent=True)
+                        res = {"elements": [], "error": type(exc).__name__, "fallback_recommended": True}
+                    if res is not None:
+                        res.setdefault("frame", [frame.width, frame.height])
+                        results.append((filt, res))
+                usable = [
+                    (f, r)
+                    for f, r in results
+                    if r.get("elements") and not r.get("error") and not r.get("fallback_recommended")
+                ]
+                text_only = bool(usable)
+                if results:
+                    merged: list[dict] = []
+                    for _f, r in usable:
+                        for el in r["elements"]:
+                            merged.append({**el, "id": len(merged) + 1})
+                    query_result = {
+                        "elements": merged,
+                        "frame": [frame.width, frame.height],
+                        "truncated": any(r.get("truncated") for _f, r in results),
+                        "fallback_recommended": not text_only,
+                        "elapsed_ms": sum(r.get("elapsed_ms") or 0 for _f, r in results),
+                    }
+                    errors = [r["error"] for _f, r in results if r.get("error")]
+                    if errors and not text_only:
+                        query_result["error"] = errors[0]
+                    self._query_groups = usable
                     self._log(
                         "query_ui",
                         turn=turn,
-                        matches=len(query_result.get("elements") or []),
-                        elapsed_ms=query_result.get("elapsed_ms"),
-                        truncated=bool(query_result.get("truncated")),
-                        fallback=bool(query_result.get("fallback_recommended")),
+                        queries=len(results),
+                        matches=len(merged),
+                        elapsed_ms=query_result["elapsed_ms"],
+                        truncated=query_result["truncated"],
+                        fallback=not text_only,
                         error=query_result.get("error"),
                         screenshot_sent=not text_only,
                     )
-                    if not text_only and query_result.get("error"):
+                    if not text_only and errors:
                         self.feedback.append(
-                            f"Accessibility query unavailable ({query_result['error']}); "
-                            "this turn has a screenshot instead."
+                            f"Accessibility query unavailable ({errors[0]}); this turn has a screenshot instead."
                         )
                     elif not text_only:
                         self.feedback.append(
                             "Accessibility query returned no usable matches; this turn has a screenshot instead."
+                        )
+                    elif len(results) > len(usable):
+                        self.feedback.append(
+                            f"{len(results) - len(usable)} of {len(results)} accessibility queries "
+                            "returned no usable matches; the rest are listed below."
                         )
         # The gate's hit test reads the same context as on an element
         # table (dialog, ancestor, help, label, placeholder, value,
@@ -1904,7 +1961,13 @@ class Brain:
             hints=self.hints,
             dry_run=self.cfg.dry_run,
             space=self.space,
-            elements=query_lines(query_result, self.space) if text_only else table.lines(self.space) if table else None,
+            elements=(
+                _labeled_query_lines(self._query_groups, self.space)
+                if text_only
+                else table.lines(self.space)
+                if table
+                else None
+            ),
             elements_truncated=bool(query_result.get("truncated")) if text_only else bool(table and table.truncated),
             observation="query" if text_only else "screenshot",
             guide=self.cfg.guide,
@@ -1919,6 +1982,7 @@ class Brain:
         if text_only:
             logged_parts["elements"] = [f"[{len(query_result.get('elements') or [])} query matches; names not logged]"]
         logged_parts["confirmed"] = [_redact_query_text(c) for c in self.confirmed]
+        logged_parts["feedback"] = [_redact_query_text(f) for f in self.feedback]
         logged = build_context(**logged_parts)
         self.feedback = []
         images = [] if text_only else list(frames) + self.extra_images
@@ -2014,7 +2078,7 @@ class Brain:
                     skipped.append(p.raw)
                     continue
                 if isinstance(p, Rejected):
-                    self.print(f"rejected: {p.raw!r} ({p.reason})")
+                    self.print(f"rejected: {_redact_query_text(p.raw)!r} ({p.reason})")
                     self.feedback.append(f"rejected {p.raw!r}: {p.reason}")
                     self._log("rejected", raw=_redact_query_text(p.raw), reason=p.reason)
                     rejected = True
@@ -2138,7 +2202,9 @@ class Brain:
             restarts=guard.restarts,
         )
         if skipped:
-            shown = "; ".join(repr(raw[:80]) for raw in skipped[:5]) + ("; ..." if len(skipped) > 5 else "")
+            shown = "; ".join(repr(_redact_query_text(raw)[:80]) for raw in skipped[:5]) + (
+                "; ..." if len(skipped) > 5 else ""
+            )
             self.feedback.append(
                 f"The {len(skipped)} line(s) after the rejected line did not run: {shown}. "
                 "Look at the new screenshot and plan from there."

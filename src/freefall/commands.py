@@ -487,8 +487,26 @@ def parse_line(
             "terminal",
             "other",
             "text_field",
+            "textbox",
+            "text_box",
+            "input",
+            "searchbox",
+            "search_field",
             "menu_item",
             "list_item",
+        }
+        # Aliases the planner naturally writes (searchbox / textbox burned
+        # whole turns on Edge before these), canonicalized like
+        # elements.QUERY_ROLE_ALIASES so the wire carries protocol roles.
+        role_aliases = {
+            "text_field": "field",
+            "textbox": "field",
+            "text_box": "field",
+            "input": "field",
+            "searchbox": "searchfield",
+            "search_field": "searchfield",
+            "menu_item": "menuitem",
+            "list_item": "cell",
         }
         filt: dict[str, Any] = {}
         tail = rest
@@ -501,7 +519,7 @@ def parse_line(
                     unknown = [r for r in roles if r not in known_roles]
                     if not roles or unknown:
                         return bad(f"query_ui roles must be known roles, not {', '.join(unknown) or 'empty'}")
-                    filt["roles"] = roles
+                    filt["roles"] = list(dict.fromkeys(role_aliases.get(r, r) for r in roles))
                 elif key == "text":
                     if not 1 <= len(value.strip()) <= 200:
                         return bad("query_ui text= needs 1-200 chars")
