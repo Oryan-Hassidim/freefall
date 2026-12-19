@@ -208,7 +208,7 @@ impl<T: Transport> Client<T> {
     /// build their accessibility tree lazily on first touch).
     fn answer_filtered_query(&mut self, q: &AxQuery, app: Option<String>) -> Result<(), String> {
         let t0 = Instant::now();
-        let timeout = Duration::from_millis(q.timeout_ms.unwrap_or(400) as u64);
+        let timeout = Duration::from_millis(q.timeout_ms.unwrap_or(700) as u64);
         let deadline = t0 + timeout;
         let mut result = AxResult {
             query_id: q.query_id.clone(),

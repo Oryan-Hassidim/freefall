@@ -151,7 +151,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         only_interactive: bool = True,
         max_depth: int = 12,
         max_results: int = 40,
-        timeout_ms: int = 400,
+        timeout_ms: int = 700,
     ) -> dict:
         """Query the bound target app's accessibility tree natively and return
         only the filtered matches (id, role, name, value, bounds, states,

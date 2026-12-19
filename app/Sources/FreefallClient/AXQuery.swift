@@ -89,7 +89,7 @@ public enum AXFilteredQuery {
             return out
         }
         out.app = app.localizedName
-        let timeoutMs = min(max(q.timeout_ms ?? 400, 50), 5000)
+        let timeoutMs = min(max(q.timeout_ms ?? 700, 50), 5000)
         let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000)
         // One lazy-tree retry (Chromium/Electron build their tree on first
         // touch) when the first walk finds nothing to act on.

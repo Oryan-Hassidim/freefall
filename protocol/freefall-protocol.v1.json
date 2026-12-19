@@ -587,11 +587,11 @@
         "only_interactive": {"type": "boolean", "default": true},
         "max_depth": {"type": "integer", "minimum": 1, "maximum": 32, "default": 12},
         "max_results": {"type": "integer", "minimum": 1, "maximum": 150, "default": 40},
-        "timeout_ms": {"type": "integer", "minimum": 50, "maximum": 5000, "default": 400, "description": "Client walk deadline; on expiry the client returns partial matches with truncated true, or error ax_timeout when it has none."}
+        "timeout_ms": {"type": "integer", "minimum": 50, "maximum": 5000, "default": 700, "description": "Client walk deadline; on expiry the client returns partial matches with truncated true, or error ax_timeout when it has none."}
       },
       "examples": [
         {"query_id": "ax_1"},
-        {"query_id": "ax_2", "app_name": "FixtureApp", "roles": ["button", "field"], "text_contains": "search", "only_visible": true, "only_interactive": true, "max_depth": 12, "max_results": 40, "timeout_ms": 400}
+        {"query_id": "ax_2", "app_name": "FixtureApp", "roles": ["button", "field"], "text_contains": "search", "only_visible": true, "only_interactive": true, "max_depth": 12, "max_results": 40, "timeout_ms": 700}
       ]
     }
   }

@@ -77,7 +77,7 @@ query. Presence of any filter field makes it a filtered query.
 | `only_interactive` | bool | `true` | Has a supported action or is focusable/text-entry. |
 | `max_depth` | int 1–32 | `12` | Traversal depth cap (window roots are depth 0). |
 | `max_results` | int 1–150 | `40` | Match cap; hitting it sets `truncated`. |
-| `timeout_ms` | int 50–5000 | `400` | Client walk deadline. |
+| `timeout_ms` | int 50–5000 | `700` | Client walk deadline. |
 
 Normalized roles: `button`, `checkbox`, `radio`, `menuitem`, `menubutton`,
 `popupbutton`, `link`, `disclosure`, `tab`, `field`, `textarea`,
