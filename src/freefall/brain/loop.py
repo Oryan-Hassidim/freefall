@@ -2104,6 +2104,15 @@ class Brain:
                 if p.verb == "done":
                     done_queued = True
 
+        # Feedback after a rejected/diverged reply must name the observation
+        # the planner will actually get next: on a text-only turn there is
+        # no screenshot to look at (benchmark A3: the model was told to look
+        # at one anyway after its `#N` line was rejected).
+        replan_hint = (
+            "Plan from the fresh query results on the next turn; this turn has no screenshot."
+            if text_only
+            else "Look at the new screenshot and plan from there."
+        )
         guard = StreamGuard()
         try:
             async for raw_chunk in stream:
@@ -2118,8 +2127,7 @@ class Brain:
                     self.print(f"reply not trusted: {guard.diverged}; stopping this turn")
                     self._log("stream_diverged", turn=turn, why=guard.diverged)
                     self.feedback.append(
-                        "Your reply started over with different lines after some had already run. "
-                        "Look at the new screenshot and plan from there."
+                        "Your reply started over with different lines after some had already run. " + replan_hint
                     )
                     stopped = True
                     break
@@ -2206,8 +2214,7 @@ class Brain:
                 "; ..." if len(skipped) > 5 else ""
             )
             self.feedback.append(
-                f"The {len(skipped)} line(s) after the rejected line did not run: {shown}. "
-                "Look at the new screenshot and plan from there."
+                f"The {len(skipped)} line(s) after the rejected line did not run: {shown}. " + replan_hint
             )
         if n_cmds == 0 and not cut and not skipped:
             self.feedback.append("Your last reply had no valid command lines. Reply with commands only.")

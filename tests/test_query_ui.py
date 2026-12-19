@@ -415,3 +415,23 @@ def test_rejected_query_text_is_not_logged_in_feedback():
     assert logged and all(secret not in entry for entry in logged)
     contexts = [kw["context"] for kind, kw in events if kind == "turn" and "context" in kw]
     assert any("text=<redacted>" in c for c in contexts)
+
+
+def test_rejected_line_feedback_on_text_only_turn_names_query_not_screenshot():
+    # Benchmark A3: on a text-only turn the planner wrote `type #14 ...`,
+    # the line was rejected (no element table), and the skipped-lines
+    # feedback still told it to "look at the new screenshot" -- there is
+    # none on a query turn, so the feedback must name the fresh query
+    # results it will actually get.
+    async def query_ui(filt):
+        return result()
+
+    script = ['type #14 "Dana Levi"\npress return\n', 'done "ok"\n']
+    brain, provider = make_brain(script, query_ui)
+    out = asyncio.run(brain.run("fill the form"))
+    assert out.status == "done"
+    assert [c["images"] for c in provider.calls] == [0, 0]
+    ctx = provider.calls[1]["messages"][1].content
+    assert "after the rejected line did not run" in ctx
+    assert "fresh query results" in ctx
+    assert "new screenshot" not in ctx
