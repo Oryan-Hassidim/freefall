@@ -211,6 +211,10 @@ pub struct AxNode {
     /// `dialog` of every element under it, as on macOS: the gate reads an OK
     /// button under "Delete Report 12? This cannot be undone." as a delete.
     pub dialog: bool,
+    /// Standard non-client window chrome (title bar, system menu, minimize/
+    /// maximize/restore/close caption buttons). Still matchable by explicit
+    /// queries, but does not count as client content for query_ui fallback.
+    pub chrome: bool,
     pub children: Vec<AxNode>,
 }
 

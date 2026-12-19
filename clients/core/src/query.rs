@@ -92,6 +92,23 @@ fn actions(role: &str) -> Vec<String> {
     out.iter().map(|s| s.to_string()).collect()
 }
 
+fn is_chrome_container(n: &AxNode) -> bool {
+    n.chrome
+        || n.id
+            .as_deref()
+            .is_some_and(|id| matches!(id.to_ascii_lowercase().as_str(), "titlebar" | "systemmenubar"))
+}
+
+fn is_window_chrome(n: &AxNode, under_chrome: bool) -> bool {
+    under_chrome
+        || is_chrome_container(n)
+        || n.role == "window"
+        || (n.role == "button"
+            && n.id
+                .as_deref()
+                .is_some_and(|id| matches!(id.to_ascii_lowercase().as_str(), "minimize" | "maximize" | "restore")))
+}
+
 /// Run a filtered query over `roots` (the bound target's tree, rects in
 /// frame pixels). `deadline` bounds the walk; on expiry partial matches
 /// return with `truncated`, or `ax_timeout` when there are none.
@@ -110,14 +127,14 @@ pub fn run_query(
     let mut matches: Vec<AxQueryElement> = Vec::new();
     let mut truncated = false;
     let mut timed_out = false;
-    // Nodes that passed visibility/interactive before role/text filtering:
-    // zero means the tree has nothing to act on (canvas-only), so vision
-    // should take over. A targeted filter matching nothing in a rich tree
-    // is not a fallback case.
+    // Nodes that passed visibility/interactive before role/text filtering,
+    // excluding standard window chrome: zero means the tree has no client
+    // content to act on (canvas-only), so vision should take over. A targeted
+    // filter matching nothing in a rich tree is not a fallback case.
     let mut relevant = 0usize;
     let mut visited = 0usize;
-    let mut stack: Vec<(&AxNode, usize)> = roots.iter().rev().map(|n| (n, 0)).collect();
-    while let Some((n, depth)) = stack.pop() {
+    let mut stack: Vec<(&AxNode, usize, bool)> = roots.iter().rev().map(|n| (n, 0, false)).collect();
+    while let Some((n, depth, under_chrome)) = stack.pop() {
         visited += 1;
         if visited > MAX_VISITED {
             truncated = true;
@@ -131,12 +148,16 @@ pub fn run_query(
         if n.secure || n.owner != Some(binding) {
             continue; // the whole subtree, as in the element table
         }
+        let next_under_chrome = under_chrome || is_chrome_container(n);
+        let chrome = is_window_chrome(n, under_chrome);
         let (cx, cy) = (n.rect[0] + n.rect[2] / 2, n.rect[1] + n.rect[3] / 2);
         let visible =
             n.rect[2] > 0 && n.rect[3] > 0 && cx >= 0 && cy >= 0 && cx < frame[0] as i64 && cy < frame[1] as i64;
         let interactive = INTERACTIVE.contains(&n.role.as_str());
         if (!only_visible || visible) && (!only_interactive || interactive) {
-            relevant += 1;
+            if !chrome {
+                relevant += 1;
+            }
             let role_ok = q.roles.as_ref().is_none_or(|roles| roles.iter().any(|r| r == &n.role));
             let name = [&n.title, &n.label, &n.placeholder, &n.id]
                 .into_iter()
@@ -170,13 +191,14 @@ pub fn run_query(
             }
         }
         if depth < max_depth {
-            stack.extend(n.children.iter().rev().map(|c| (c, depth + 1)));
+            stack.extend(n.children.iter().rev().map(|c| (c, depth + 1, next_under_chrome)));
         } else if !n.children.is_empty() {
             truncated = true;
         }
     }
     let error = (timed_out && matches.is_empty()).then(|| "ax_timeout".to_string());
-    let fallback_recommended = error.is_some() || (matches.is_empty() && relevant == 0);
+    let explicit_hit = q.text_contains.is_some() && !matches.is_empty();
+    let fallback_recommended = error.is_some() || (relevant == 0 && !explicit_hit);
     QueryOutcome {
         matches,
         truncated,
@@ -296,6 +318,71 @@ mod tests {
         let out = run_query(&[root], APP, [1280, 800], &query(), Instant::now());
         assert!(out.truncated);
         assert_eq!(out.error.as_deref(), Some("ax_timeout"));
+        assert!(out.fallback_recommended);
+    }
+
+    fn chrome_only_window() -> AxNode {
+        let chrome = |role: &str, title: &str, rect: [i64; 4]| {
+            let mut n = node(role, title, rect);
+            n.chrome = true;
+            n
+        };
+        let mut root = node("window", "Canvas", [0, 0, 640, 480]);
+        root.children = vec![
+            chrome("menuitem", "System", [8, 8, 24, 24]),
+            chrome("button", "Minimize", [540, 8, 30, 24]),
+            chrome("button", "Maximize", [572, 8, 30, 24]),
+            chrome("button", "Close", [604, 8, 30, 24]),
+        ];
+        root
+    }
+
+    #[test]
+    fn chrome_only_window_recommends_fallback() {
+        let root = chrome_only_window();
+        let out = run(&[root.clone()], &query());
+        assert_eq!(out.matches.len(), 4);
+        assert!(out.fallback_recommended);
+        assert!(out.error.is_none());
+
+        let mut btn_q = query();
+        btn_q.roles = Some(vec!["button".into()]);
+        let out = run(&[root], &btn_q);
+        assert_eq!(out.matches.len(), 3);
+        assert!(out.fallback_recommended);
+    }
+
+    #[test]
+    fn explicit_query_still_finds_window_chrome() {
+        let root = chrome_only_window();
+        let mut q = query();
+        q.roles = Some(vec!["button".into()]);
+        q.text_contains = Some("close".into());
+        let out = run(&[root], &q);
+        assert_eq!(out.matches.len(), 1);
+        assert_eq!(out.matches[0].name.as_deref(), Some("Close"));
+        assert!(!out.fallback_recommended);
+    }
+
+    #[test]
+    fn chrome_plus_content_does_not_recommend_fallback() {
+        let mut root = chrome_only_window();
+        root.children.push(node("button", "Save", [20, 80, 80, 28]));
+        let out = run(&[root.clone()], &query());
+        assert!(!out.fallback_recommended);
+
+        let mut miss = query();
+        miss.text_contains = Some("missing".into());
+        let out = run(&[root], &miss);
+        assert!(out.matches.is_empty() && !out.fallback_recommended);
+    }
+
+    #[test]
+    fn chrome_only_with_only_interactive_false_still_recommends_fallback() {
+        let root = chrome_only_window();
+        let mut q = query();
+        q.only_interactive = Some(false);
+        let out = run(&[root], &q);
         assert!(out.fallback_recommended);
     }
 }

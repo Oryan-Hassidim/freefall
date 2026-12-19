@@ -1081,3 +1081,46 @@ fn off_target_window_hints_stay_gated_to_exact_windows_background_post_failures(
     assert_eq!(r[0]["error"], "no_target_app");
     assert!(c.refusal_hints().next().is_none());
 }
+
+#[test]
+fn chrome_only_window_recommends_fallback_unless_explicitly_queried() {
+    let (mut c, mut brain, h) = session(Mode::DryRun, true);
+    let chrome = |role: &str, title: &str, rect: [i64; 4]| AxNode {
+        role: role.into(),
+        title: Some(title.into()),
+        enabled: true,
+        owner: Some(APP),
+        rect,
+        chrome: true,
+        ..Default::default()
+    };
+    h.tree.borrow_mut().extend([
+        chrome("menuitem", "System", [8, 8, 24, 24]),
+        chrome("button", "Minimize", [540, 8, 30, 24]),
+        chrome("button", "Maximize", [572, 8, 30, 24]),
+        chrome("button", "Close", [604, 8, 30, 24]),
+    ]);
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    brain.expect("ax.elements");
+
+    brain.say(
+        "ax.query",
+        json!({"query_id": "q1", "only_visible": true, "only_interactive": true}),
+    );
+    c.pump(T).unwrap();
+    let res = brain.expect("ax.result");
+    assert_eq!(res["fallback_recommended"], json!(true));
+    assert_eq!(res["matches"].as_array().unwrap().len(), 4);
+
+    brain.say(
+        "ax.query",
+        json!({"query_id": "q2", "roles": ["button"], "text_contains": "close"}),
+    );
+    c.pump(T).unwrap();
+    let res = brain.expect("ax.result");
+    assert_eq!(res["fallback_recommended"], json!(false));
+    assert_eq!(res["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(res["matches"][0]["name"], json!("Close"));
+}
