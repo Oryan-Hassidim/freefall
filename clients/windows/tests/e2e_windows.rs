@@ -254,7 +254,7 @@ fn private_background_session_types_and_presses_through_ui_automation() {
     std::fs::write(
         &script,
         format!(
-            "type #{} \"hello from freefall\"\npress #{}\ndone \"typed and pressed\"\n",
+            "screenshot\n---\ntype #{} \"hello from freefall\"\npress #{}\ndone \"typed and pressed\"\n",
             field.n.unwrap(),
             button.n.unwrap()
         ),
@@ -264,6 +264,7 @@ fn private_background_session_types_and_presses_through_ui_automation() {
     c.send_text("fill in the name and press the button").unwrap();
     let deadline = Instant::now() + Duration::from_secs(40);
     let mut last = Instant::now();
+    let mut filtered_queries = 0usize;
     loop {
         assert!(
             Instant::now() < deadline,
@@ -271,16 +272,24 @@ fn private_background_session_types_and_presses_through_ui_automation() {
             c.results,
             c.log
         );
-        if let Some(BrainEvent::TaskUpdated(t)) = c.pump(Duration::from_millis(100)).unwrap()
-            && t.state == "done"
-        {
-            break;
+        match c.pump(Duration::from_millis(100)).unwrap() {
+            Some(BrainEvent::AxQuery(q)) if q.filtered() => {
+                filtered_queries += 1;
+            }
+            Some(BrainEvent::TaskUpdated(t)) if t.state == "done" => {
+                break;
+            }
+            _ => {}
         }
         if last.elapsed() > Duration::from_millis(500) {
             c.capture_once().unwrap();
             last = Instant::now();
         }
     }
+    assert_eq!(
+        filtered_queries, 1,
+        "turn 1 should run a filtered query_ui (text-only), and turn 2 should use the requested screenshot"
+    );
     let via: Vec<String> = c
         .results
         .iter()
