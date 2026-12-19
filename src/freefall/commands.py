@@ -449,25 +449,67 @@ def parse_line(
 
     if verb == "screenshot":
         if rest:
+            # "Screenshot shows the login dialog" is prose, not a command.
+            if verb_word[0].isupper():
+                return None
             return bad("screenshot takes no arguments")
         return Command("screenshot", {}, raw, index)
 
     if verb == "query_ui":
         # query_ui [roles=button,field] [text="search"] [all] [max=N]
+        # Validated here so a bad filter is rejected with feedback instead
+        # of silently falling back to a screenshot turn. Roles mirror
+        # elements.QUERY_ROLES (plus its aliases).
+        known_roles = {
+            "button",
+            "checkbox",
+            "radio",
+            "menuitem",
+            "menubutton",
+            "popupbutton",
+            "link",
+            "disclosure",
+            "tab",
+            "field",
+            "textarea",
+            "searchfield",
+            "combobox",
+            "cell",
+            "row",
+            "slider",
+            "incrementor",
+            "colorwell",
+            "text",
+            "image",
+            "window",
+            "group",
+            "document",
+            "terminal",
+            "other",
+            "text_field",
+            "menu_item",
+            "list_item",
+        }
         filt: dict[str, Any] = {}
         tail = rest
         while tail:
-            m2 = re.match(r'(roles|text|max)=("[^"]*"|\S+)\s*(.*)$', tail, re.S)
+            m2 = re.match(r'(roles|text|max)=("[^"]*"|' + "'[^']*'" + r"|\S+)\s*(.*)$", tail, re.S)
             if m2:
                 key, value, tail = m2.group(1), _unquote(m2.group(2)), m2.group(3).strip()
                 if key == "roles":
-                    filt["roles"] = [r for r in re.split(r"[,\s]+", value) if r]
+                    roles = [r.lower() for r in re.split(r"[,\s]+", value) if r]
+                    unknown = [r for r in roles if r not in known_roles]
+                    if not roles or unknown:
+                        return bad(f"query_ui roles must be known roles, not {', '.join(unknown) or 'empty'}")
+                    filt["roles"] = roles
                 elif key == "text":
-                    filt["text_contains"] = value
-                elif value.isdigit():
+                    if not 1 <= len(value.strip()) <= 200:
+                        return bad("query_ui text= needs 1-200 chars")
+                    filt["text_contains"] = value.strip()
+                elif value.isdigit() and 1 <= int(value) <= 150:
                     filt["max_results"] = int(value)
                 else:
-                    return bad("query_ui max=N needs a number")
+                    return bad("query_ui max=N needs a number 1-150")
             elif tail == "all" or tail.startswith("all "):
                 filt["only_interactive"] = False
                 tail = tail[3:].strip()

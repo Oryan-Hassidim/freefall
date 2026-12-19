@@ -155,7 +155,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
     ) -> dict:
         """Query the bound target app's accessibility tree natively and return
         only the filtered matches (id, role, name, value, bounds, states,
-        supported_actions) plus elapsed_ms, truncated and
+        supported_actions, and dialog/ancestor/help context when present) plus elapsed_ms, truncated and
         fallback_recommended. No screenshot is taken or returned: prefer this
         over freefall_observe when looking for a control or text, and fall
         back to observe when fallback_recommended is true. app_name is an

@@ -38,3 +38,21 @@ fn screenshot_and_bad_query_ui() {
     assert!(matches!(parse("query_ui max=ten"), Some(Parsed::Rejected(_))));
     assert!(matches!(parse("query_ui bogus=1"), Some(Parsed::Rejected(_))));
 }
+
+#[test]
+fn query_ui_validation_and_prose() {
+    let Some(Parsed::Command(c)) = parse("query_ui text='search now'") else {
+        panic!("expected a command");
+    };
+    assert_eq!(c.args["filter"], json!({"text_contains": "search now"}));
+    for line in [
+        "query_ui max=0",
+        "query_ui max=151",
+        "query_ui roles=bogus",
+        "query_ui roles=",
+        "query_ui text=\"\"",
+    ] {
+        assert!(matches!(parse(line), Some(Parsed::Rejected(_))), "{line}");
+    }
+    assert!(parse("Screenshot shows the login dialog").is_none());
+}

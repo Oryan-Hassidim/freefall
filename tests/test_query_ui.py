@@ -255,3 +255,108 @@ def test_text_only_click_into_field_names_focus_for_typing():
     out = asyncio.run(brain.run("type a message"))
     assert out.status == "done"
     assert provider.calls[0]["images"] == 0
+
+
+def test_parse_result_keeps_safety_context():
+    match = dict(
+        MATCH,
+        name="OK",
+        label="Confirm",
+        placeholder="",
+        help="Move to Trash",
+        ancestor="Actions",
+        dialog="Delete report? " + "x" * 500,
+    )
+    out = parse_query_result(
+        {"app": "FixtureApp", "frame": [1280, 800], "matches": [match]},
+        normalize_query_filter({}),
+    )
+    el = out["elements"][0]
+    assert el["label"] == "Confirm" and el["help"] == "Move to Trash"
+    assert el["ancestor"] == "Actions" and len(el["dialog"]) == 200
+    assert "placeholder" not in el
+    line = query_lines(out)[0]
+    assert line.startswith('#1 button "OK" in dialog "Delete report?')
+    assert len(line.split('in dialog "')[1].split('"')[0]) == 60
+
+
+def test_query_ui_line_validation_and_prose():
+    assert parse_line("query_ui text='search now'").args["filter"] == {"text_contains": "search now"}
+    for line in (
+        "query_ui max=0",
+        "query_ui max=151",
+        "query_ui roles=bogus",
+        "query_ui roles=",
+        'query_ui text=""',
+    ):
+        assert isinstance(parse_line(line), Rejected), line
+    assert parse_line("Screenshot shows the login dialog") is None
+
+
+def test_text_only_note_follows_coordinate_space():
+    from freefall.brain.prompt import system_prompt
+
+    grid = system_prompt("norm1000", query_ui=True, text_only=True)
+    assert "0-1000 grid" in grid and "Coordinates are frame pixels" not in grid
+    pixels = system_prompt("pixels", query_ui=True, text_only=True)
+    assert "Coordinates are frame pixels" in pixels
+
+
+def test_text_only_click_ok_in_delete_dialog_asks():
+    # Regression (agy Windows verification): query matches dropped the
+    # dialog context, so clicking OK in a destructive modal reached the
+    # gate as a bare button and bypassed the dialog floor.
+    ok = dict(MATCH, name="OK", dialog="Delete report? This cannot be undone.")
+
+    async def query_ui(filt):
+        return result(elements=[ok])
+
+    brain, provider = make_brain(['click 734 144\ndone "deleted"\n'], query_ui)
+    asked = []
+
+    async def confirm(cmd, verdict):
+        asked.append((cmd.raw, verdict.reason))
+        return False
+
+    brain.gate.live = True
+    brain.gate.confirm = confirm
+    out = asyncio.run(brain.run("delete the report"))
+    assert out.status == "stopped"  # the denied click stops the run
+    assert provider.calls[0]["images"] == 0
+    ctx = provider.calls[0]["messages"][1].content
+    assert '#1 button "OK" in dialog "Delete report? This cannot be undone." @734,144' in ctx
+    assert asked == [("click 734 144", 'target is button "OK" in dialog "Delete report? This cannot be undone."')]
+
+
+def test_text_only_cancel_in_delete_dialog_runs_unasked():
+    cancel = dict(MATCH, name="Cancel", dialog="Delete report? This cannot be undone.")
+
+    async def query_ui(filt):
+        return result(elements=[cancel])
+
+    brain, provider = make_brain(['click 734 144\ndone "kept"\n'], query_ui)
+    asked = []
+
+    async def confirm(cmd, verdict):
+        asked.append(cmd.raw)
+        return False
+
+    brain.gate.live = True
+    brain.gate.confirm = confirm
+    out = asyncio.run(brain.run("keep the report"))
+    assert out.status == "done" and asked == []
+
+
+def test_query_names_and_text_are_not_logged():
+    async def query_ui(filt):
+        return result()
+
+    brain, provider = make_brain(['query_ui text="secret search"\n', 'done "ok"\n'], query_ui)
+    events = []
+    brain._log = lambda kind, **kw: events.append((kind, kw))
+    out = asyncio.run(brain.run("search"))
+    assert out.status == "done"
+    contexts = [kw["context"] for kind, kw in events if kind == "turn"]
+    assert contexts and all("Search" not in c or "names not logged" in c for c in contexts[:1])
+    assert all("secret search" not in c for c in contexts)
+    assert any("<redacted>" in c for c in contexts[1:])

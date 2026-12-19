@@ -551,6 +551,10 @@ pub fn parse_line(
 
     if verb == "screenshot" {
         if !rest.is_empty() {
+            // "Screenshot shows the login dialog" is prose, not a command.
+            if first_upper(&verb_word) {
+                return None;
+            }
             return bad("screenshot takes no arguments".into());
         }
         return Some(Parsed::Command(Command::new("screenshot", Map::new(), raw, index)));
@@ -572,8 +576,9 @@ pub fn parse_line(
             else {
                 return bad("query_ui takes roles=button,field, text=\"search\", all, max=N".into());
             };
-            let (value, next) = if let Some(quoted) = after.strip_prefix('"') {
-                match quoted.find('"') {
+            let (value, next) = if let Some(quoted) = after.strip_prefix('"').or_else(|| after.strip_prefix('\'')) {
+                let quote = &after[..1];
+                match quoted.find(quote) {
                     Some(end) => (&after[..end + 2], strip(&quoted[end + 1..])),
                     None => (after, ""),
                 }
@@ -584,21 +589,68 @@ pub fn parse_line(
                 }
             };
             let value = unquote(value);
+            // Validated here, as in the Python parser, so a bad filter is
+            // rejected with feedback instead of a silent screenshot turn.
+            const KNOWN_ROLES: &[&str] = &[
+                "button",
+                "checkbox",
+                "radio",
+                "menuitem",
+                "menubutton",
+                "popupbutton",
+                "link",
+                "disclosure",
+                "tab",
+                "field",
+                "textarea",
+                "searchfield",
+                "combobox",
+                "cell",
+                "row",
+                "slider",
+                "incrementor",
+                "colorwell",
+                "text",
+                "image",
+                "window",
+                "group",
+                "document",
+                "terminal",
+                "other",
+                "text_field",
+                "menu_item",
+                "list_item",
+            ];
             match key {
                 "roles" => {
-                    let roles: Vec<&str> = value
+                    let roles: Vec<String> = value
                         .split(|c: char| c == ',' || c.is_whitespace())
                         .filter(|r| !r.is_empty())
+                        .map(|r| r.to_lowercase())
                         .collect();
+                    let unknown: Vec<&String> = roles.iter().filter(|r| !KNOWN_ROLES.contains(&r.as_str())).collect();
+                    if roles.is_empty() || !unknown.is_empty() {
+                        let bad_roles = unknown.iter().map(|r| r.as_str()).collect::<Vec<_>>().join(", ");
+                        return bad(format!(
+                            "query_ui roles must be known roles, not {}",
+                            if bad_roles.is_empty() { "empty" } else { &bad_roles }
+                        ));
+                    }
                     filt.insert("roles".into(), json!(roles));
                 }
                 "text" => {
-                    filt.insert("text_contains".into(), json!(value));
+                    let text = value.trim();
+                    if text.is_empty() || text.chars().count() > 200 {
+                        return bad("query_ui text= needs 1-200 chars".into());
+                    }
+                    filt.insert("text_contains".into(), json!(text));
                 }
-                _ if !value.is_empty() && value.chars().all(|c| c.is_ascii_digit()) => {
-                    filt.insert("max_results".into(), json!(value.parse::<i64>().unwrap_or(0)));
-                }
-                _ => return bad("query_ui max=N needs a number".into()),
+                _ => match value.parse::<i64>() {
+                    Ok(n) if (1..=150).contains(&n) => {
+                        filt.insert("max_results".into(), json!(n));
+                    }
+                    _ => return bad("query_ui max=N needs a number 1-150".into()),
+                },
             }
             tail = next;
         }

@@ -186,7 +186,10 @@ def parse_query_result(data: dict, filt: dict) -> dict:
             "states": states or ["enabled"],
             "supported_actions": actions,
         }
-        for key in ("name", "value"):
+        # Safety context, as on the element table: the gate reads dialog,
+        # ancestor, help, label and placeholder around a match, so a click
+        # on "OK" in a delete dialog is classified by the dialog's text.
+        for key in ("name", "label", "placeholder", "help", "ancestor", "dialog", "value"):
             v = _clean_text(m.get(key))
             if v:
                 el[key] = v
@@ -228,6 +231,10 @@ def query_lines(result: dict, space: str = "pixels") -> list[str]:
         for state in ("disabled", "checked", "focused", "expanded"):
             if state in el.get("states", []):
                 line += f" ({state})"
+        if not el.get("name") and el.get("ancestor"):
+            line += f" in {quote(el['ancestor'][:PROMPT_VALUE_CHARS])}"
+        if el.get("dialog"):
+            line += f" in dialog {quote(el['dialog'][:PROMPT_VALUE_CHARS])}"
         out.append(f"{line} @{cx},{cy}")
     return out
 

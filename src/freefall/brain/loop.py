@@ -373,6 +373,12 @@ class CommandSink(Protocol):
     def release_all(self) -> list[OSEvent]: ...
 
 
+def _redact_query_text(text: str) -> str:
+    """A model line with any `query_ui text=...` value redacted, for logs:
+    query text is not logged (protocol/accessibility-query-spec.md)."""
+    return re.sub(r'(query_ui[^\n]*?\btext=)("[^"]*"|' + "'[^']*'" + r"|\S+)", r"\1<redacted>", text)
+
+
 class Brain:
     # A mutating line, or a line a `point` returns, that is denied, declined
     # or fails stops the run (public #296): the lines after it were planned
@@ -1789,8 +1795,14 @@ class Brain:
                     query_result = await self.query_ui(filt)
                 except Exception as exc:  # a failed query falls back to vision
                     self._log("query_ui", turn=turn, error=type(exc).__name__, screenshot_sent=True)
+                    self.feedback.append(
+                        f"Accessibility query failed ({type(exc).__name__}); this turn has a screenshot instead."
+                    )
                     query_result = None
                 if query_result is not None:
+                    # Bounds are frame pixels by spec; fill the frame size
+                    # so norm1000 centres convert even if a client omitted it.
+                    query_result.setdefault("frame", [frame.width, frame.height])
                     text_only = bool(
                         query_result.get("elements")
                         and not query_result.get("error")
@@ -1811,11 +1823,25 @@ class Brain:
                             f"Accessibility query unavailable ({query_result['error']}); "
                             "this turn has a screenshot instead."
                         )
+                    elif not text_only:
+                        self.feedback.append(
+                            "Accessibility query returned no usable matches; this turn has a screenshot instead."
+                        )
+        # The gate's hit test reads the same context as on an element
+        # table (dialog, ancestor, help, label, placeholder, value,
+        # enabled), so a text-only click is classified like a table click.
         self._query_matches = (
             [
                 {
                     "role": el["role"],
                     "title": el.get("name"),
+                    "label": el.get("label"),
+                    "placeholder": el.get("placeholder"),
+                    "help": el.get("help"),
+                    "ancestor": el.get("ancestor"),
+                    "dialog": el.get("dialog"),
+                    "value": el.get("value"),
+                    "enabled": "disabled" not in el.get("states", []),
                     "x": el["bounds"][0],
                     "y": el["bounds"][1],
                     "w": el["bounds"][2],
@@ -1886,9 +1912,14 @@ class Brain:
         )
         context = build_context(**parts)
         # Private hints (the user's memory) and per-app notes reach the model but never the run log.
-        logged = build_context(
-            **{**parts, "hints": [h for h in self.hints if h not in self.private_hints], "app_notes": None}
-        )
+        # Query match names/values and query text are not logged either: the
+        # logged context carries only the match count, and confirmed
+        # query_ui lines have their text= redacted.
+        logged_parts = {**parts, "hints": [h for h in self.hints if h not in self.private_hints], "app_notes": None}
+        if text_only:
+            logged_parts["elements"] = [f"[{len(query_result.get('elements') or [])} query matches; names not logged]"]
+        logged_parts["confirmed"] = [_redact_query_text(c) for c in self.confirmed]
+        logged = build_context(**logged_parts)
         self.feedback = []
         images = [] if text_only else list(frames) + self.extra_images
         self.extra_images = []
@@ -1906,9 +1937,10 @@ class Brain:
             text_only=text_only,
         )
         messages = [Message("system", prompt), Message("user", context)]
+        sent = "query, text-only" if text_only else f"{len(frame.jpeg) // 1024} KB"
         self.print(
             f"turn {turn}: frame #{frame.seq} age {1000 * (request_t - obs_t):.0f} ms, "
-            f"{frame.width}x{frame.height}, {len(frame.jpeg) // 1024} KB -> {self.provider.name}"
+            f"{frame.width}x{frame.height}, {sent} -> {self.provider.name}"
         )
         self._log(
             "turn",
@@ -1974,17 +2006,17 @@ class Brain:
                 if done_queued:
                     # `done` ends the turn: lines the model wrote after it never run.
                     self.print(f"ignored after done: {p.raw}")
-                    self._log("after_done", turn=turn, raw=p.raw)
+                    self._log("after_done", turn=turn, raw=_redact_query_text(p.raw))
                     continue
                 if rejected:
                     self.print(f"skipped after a rejected line: {p.raw}")
-                    self._log("after_rejected", turn=turn, raw=p.raw)
+                    self._log("after_rejected", turn=turn, raw=_redact_query_text(p.raw))
                     skipped.append(p.raw)
                     continue
                 if isinstance(p, Rejected):
                     self.print(f"rejected: {p.raw!r} ({p.reason})")
                     self.feedback.append(f"rejected {p.raw!r}: {p.reason}")
-                    self._log("rejected", raw=p.raw, reason=p.reason)
+                    self._log("rejected", raw=_redact_query_text(p.raw), reason=p.reason)
                     rejected = True
                     continue
                 n_cmds += 1
@@ -1992,7 +2024,7 @@ class Brain:
                 t = ActionTiming(
                     turn=turn,
                     index=n_cmds,
-                    command=p.raw,
+                    command=_redact_query_text(p.raw),
                     frame_t=obs_t,
                     request_t=request_t,
                     headers_t=headers_t,
@@ -2055,7 +2087,7 @@ class Brain:
                     cut = parser.buffer.strip()
                     parser.buffer = ""
                     self.print(f"reply cut at the token limit: {cut[:80]!r} did not run")
-                    self._log("reply_cut", turn=turn, raw=cut)
+                    self._log("reply_cut", turn=turn, raw=_redact_query_text(cut))
                     self.feedback.append(
                         f"Your reply was cut off at the token limit, so its last line {cut[:80]!r} did not run. "
                         "Resend that command, and keep replies shorter."
@@ -2096,7 +2128,7 @@ class Brain:
             "turn_done",
             turn=turn,
             commands=n_cmds,
-            text="".join(text_parts),
+            text=_redact_query_text("".join(text_parts)),
             prose=parser.prose[-5:],
             ttft_ms=ttft,
             input_tokens=getattr(pt, "input_tokens", None),

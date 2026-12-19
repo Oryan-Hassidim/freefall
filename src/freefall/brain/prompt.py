@@ -226,9 +226,19 @@ screenshot                                  (next turn gets a screenshot; use it
 - Prefer query_ui over screenshot whenever you are looking for a control or text. A screenshot turn also lists the full element table, where press #N / type #N / focus #N work; on a query turn #N is only a list number, so click its @X,Y centre instead.
 """
 
-TEXT_ONLY_NOTE = """
-This turn has NO screenshot: the element list below is the filtered accessibility query result. Coordinates are frame pixels; click the @X,Y centre of the element you need. If you cannot decide from the list, write query_ui with narrower roles/text, or screenshot for a visual turn.
+
+def text_only_note(space: str = "pixels") -> str:
+    """The text-only turn note, in the coordinate space the model writes:
+    frame pixels, or the 0-1000 grid (the @X,Y centres follow it)."""
+    coords = (
+        "Coordinates are on the 0-1000 grid (0 0 top-left, 1000 1000 bottom-right)"
+        if space == "norm1000"
+        else "Coordinates are frame pixels"
+    )
+    return f"""
+This turn has NO screenshot: the element list below is the filtered accessibility query result. {coords}; click the @X,Y centre of the element you need. If you cannot decide from the list, write query_ui with narrower roles/text, or screenshot for a visual turn.
 """
+
 
 GUIDE_ELEMENT_PROMPT = """
 Element ids (this turn lists the app's accessibility elements as #N):
@@ -310,7 +320,7 @@ def system_prompt(
         el = (GUIDE_ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
         return prompt + el + seen + _language_hint(language)
     el = (ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
-    q = (QUERY_PROMPT + (TEXT_ONLY_NOTE if text_only else "")) if query_ui else ""
+    q = (QUERY_PROMPT + (text_only_note(space) if text_only else "")) if query_ui else ""
     return prompt + el + q + (POINT_PROMPT if pointer else "") + seen + _language_hint(language)
 
 
