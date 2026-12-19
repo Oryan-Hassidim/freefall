@@ -1081,3 +1081,164 @@ fn off_target_window_hints_stay_gated_to_exact_windows_background_post_failures(
     assert_eq!(r[0]["error"], "no_target_app");
     assert!(c.refusal_hints().next().is_none());
 }
+
+#[test]
+fn chrome_only_window_recommends_fallback_unless_explicitly_queried() {
+    let (mut c, mut brain, h) = session(Mode::DryRun, true);
+    let chrome = |role: &str, title: &str, rect: [i64; 4]| AxNode {
+        role: role.into(),
+        title: Some(title.into()),
+        enabled: true,
+        owner: Some(APP),
+        rect,
+        chrome: true,
+        ..Default::default()
+    };
+    h.tree.borrow_mut().extend([
+        chrome("menuitem", "System", [8, 8, 24, 24]),
+        chrome("button", "Minimize", [540, 8, 30, 24]),
+        chrome("button", "Maximize", [572, 8, 30, 24]),
+        chrome("button", "Close", [604, 8, 30, 24]),
+    ]);
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    brain.expect("ax.elements");
+
+    brain.say(
+        "ax.query",
+        json!({"query_id": "q1", "only_visible": true, "only_interactive": true}),
+    );
+    c.pump(T).unwrap();
+    let res = brain.expect("ax.result");
+    assert_eq!(res["fallback_recommended"], json!(true));
+    assert_eq!(res["matches"].as_array().unwrap().len(), 4);
+
+    brain.say(
+        "ax.query",
+        json!({"query_id": "q2", "roles": ["button"], "text_contains": "close"}),
+    );
+    c.pump(T).unwrap();
+    let res = brain.expect("ax.result");
+    assert_eq!(res["fallback_recommended"], json!(false));
+    assert_eq!(res["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(res["matches"][0]["name"], json!("Close"));
+}
+
+#[test]
+fn filtered_query_passes_tree_options_and_does_not_retry_past_deadline() {
+    use freefall_client_core::backend::{Accessibility, TreeOptions};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct RecordingOptionsAx {
+        inner: Box<dyn Accessibility>,
+        calls: Rc<RefCell<Vec<TreeOptions>>>,
+        sleep_ms: u64,
+    }
+
+    impl Accessibility for RecordingOptionsAx {
+        fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
+            self.inner.tree(target, region, frame)
+        }
+        fn tree_with_options(
+            &mut self,
+            target: TargetBinding,
+            region: [f64; 4],
+            frame: [u32; 2],
+            options: TreeOptions,
+        ) -> Result<Vec<AxNode>, String> {
+            self.calls.borrow_mut().push(options);
+            if self.sleep_ms > 0 {
+                std::thread::sleep(Duration::from_millis(self.sleep_ms));
+            }
+            self.inner.tree_with_options(target, region, frame, options)
+        }
+        fn act(
+            &mut self,
+            target: TargetBinding,
+            element: &AxElement,
+            action: &AxAction,
+        ) -> Result<&'static str, String> {
+            self.inner.act(target, element, action)
+        }
+    }
+
+    let (client_end, brain_end) = mem_pair();
+    let (mut backends, _h) = fakes::backends(Some(APP));
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    backends.ax = Box::new(RecordingOptionsAx {
+        inner: backends.ax,
+        calls: calls.clone(),
+        sleep_ms: 0,
+    });
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    cfg.mode = Mode::DryRun;
+    cfg.scope = CaptureScope::Private {
+        display: 1,
+        binding: APP,
+        name: "FixtureApp".into(),
+    };
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    c.start(Duration::from_secs(1)).unwrap();
+    brain.expect("session.create");
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    brain.expect("ax.elements");
+
+    // Button-only query skips value reads and forwards max_depth + deadline.
+    brain.say(
+        "ax.query",
+        json!({"query_id": "q1", "roles": ["button"], "max_depth": 5, "timeout_ms": 200}),
+    );
+    c.pump(T).unwrap();
+    let _ = brain.expect("ax.result");
+    let opts = calls.borrow()[0];
+    assert!(!opts.read_values);
+    assert_eq!(opts.max_depth, 5);
+    assert!(opts.deadline.is_some());
+    let after_q1 = calls.borrow().len();
+
+    // Field query requests value reads.
+    brain.say("ax.query", json!({"query_id": "q2", "roles": ["field"]}));
+    c.pump(T).unwrap();
+    let _ = brain.expect("ax.result");
+    assert!(calls.borrow()[after_q1].read_values);
+
+    // Exhausted deadline returns ax_timeout without a second walk.
+    let (client_end, brain_end) = mem_pair();
+    let (mut backends, _h) = fakes::backends(Some(APP));
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    backends.ax = Box::new(RecordingOptionsAx {
+        inner: backends.ax,
+        calls: calls.clone(),
+        sleep_ms: 80,
+    });
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    cfg.mode = Mode::DryRun;
+    cfg.scope = CaptureScope::Private {
+        display: 1,
+        binding: APP,
+        name: "FixtureApp".into(),
+    };
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_2", "brain": "freefall/0.2"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    c.start(Duration::from_secs(1)).unwrap();
+    brain.expect("session.create");
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    brain.expect("ax.elements");
+
+    brain.say("ax.query", json!({"query_id": "q3", "timeout_ms": 50}));
+    c.pump(T).unwrap();
+    let res = brain.expect("ax.result");
+    assert_eq!(calls.borrow().len(), 1, "must not retry after deadline expires");
+    assert_eq!(res["error"], json!("ax_timeout"));
+    assert_eq!(res["truncated"], json!(true));
+    assert_eq!(res["fallback_recommended"], json!(true));
+}

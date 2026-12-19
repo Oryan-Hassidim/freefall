@@ -27,6 +27,7 @@ pub mod control {
     pub const DOCUMENT: i32 = 50030;
     pub const SPLIT_BUTTON: i32 = 50031;
     pub const WINDOW: i32 = 50032;
+    pub const TITLE_BAR: i32 = 50037;
 }
 
 pub fn role(control_type: i32) -> &'static str {
@@ -156,10 +157,34 @@ fn non_empty(s: &str) -> Option<String> {
     (!s.trim().is_empty()).then(|| s.to_string())
 }
 
-/// `start_time` answers the start time of a pid (GetProcessTimes), so each
-/// node carries the app instance it belongs to and the core can drop nodes
-/// of any other process.
-pub fn to_ax(e: &UiaElement, start_time: &dyn Fn(u32) -> Option<u64>) -> AxNode {
+fn is_chrome_container(e: &UiaElement) -> bool {
+    e.control_type == control::TITLE_BAR
+        || e.automation_id.eq_ignore_ascii_case("TitleBar")
+        || e.automation_id.eq_ignore_ascii_case("SystemMenuBar")
+}
+
+fn is_chrome_caption_button(e: &UiaElement) -> bool {
+    e.control_type == control::BUTTON
+        && matches!(
+            e.automation_id.to_ascii_lowercase().as_str(),
+            "minimize" | "maximize" | "restore"
+        )
+}
+
+fn to_ax_with_chrome(
+    e: &UiaElement,
+    start_time: &dyn Fn(u32) -> Option<u64>,
+    under_chrome: bool,
+    caption_siblings: bool,
+) -> AxNode {
+    let container_chrome = under_chrome || is_chrome_container(e);
+    // A caption Close button is chrome under a title-bar container or beside
+    // Minimize/Maximize/Restore siblings (some frameworks expose the caption
+    // buttons as direct window children); a lone client-area Close is not.
+    let caption_close =
+        caption_siblings && e.control_type == control::BUTTON && e.automation_id.eq_ignore_ascii_case("Close");
+    let chrome = container_chrome || is_chrome_caption_button(e) || caption_close;
+    let child_caption_siblings = e.children.iter().any(is_chrome_caption_button);
     AxNode {
         role: role(e.control_type).to_string(),
         title: non_empty(&e.name),
@@ -175,12 +200,23 @@ pub fn to_ax(e: &UiaElement, start_time: &dyn Fn(u32) -> Option<u64>) -> AxNode 
         }),
         rect: e.rect,
         dialog: !e.is_password && is_dialog(e),
+        chrome,
         children: if e.is_password {
             Vec::new()
         } else {
-            e.children.iter().map(|c| to_ax(c, start_time)).collect()
+            e.children
+                .iter()
+                .map(|c| to_ax_with_chrome(c, start_time, container_chrome, child_caption_siblings))
+                .collect()
         },
     }
+}
+
+/// `start_time` answers the start time of a pid (GetProcessTimes), so each
+/// node carries the app instance it belongs to and the core can drop nodes
+/// of any other process.
+pub fn to_ax(e: &UiaElement, start_time: &dyn Fn(u32) -> Option<u64>) -> AxNode {
+    to_ax_with_chrome(e, start_time, false, false)
 }
 
 /// A BoundingRectangle (`[left, top, width, height]` in screen pixels) to
@@ -619,5 +655,46 @@ mod tests {
         ));
         // Drive mode (background=false) keeps Focus.
         assert_eq!(plan_act(&button, &AxAction::Focus, None, false).unwrap(), UiaAct::Focus);
+    }
+
+    #[test]
+    fn title_bar_subtree_is_marked_chrome_while_client_close_is_not() {
+        let start = |pid: u32| (pid == 10).then_some(99);
+        let el = |control_type, name: &str, automation_id: &str| UiaElement {
+            control_type,
+            name: name.into(),
+            automation_id: automation_id.into(),
+            is_enabled: true,
+            process_id: 10,
+            rect: [10, 10, 30, 20],
+            ..Default::default()
+        };
+        let mut sys_menu = el(50010, "SystemBar", "SystemMenuBar");
+        sys_menu.children = vec![el(control::MENU_ITEM, "System (localized)", "")];
+        let mut title_bar = el(control::TITLE_BAR, "", "TitleBar");
+        title_bar.children = vec![
+            sys_menu,
+            el(control::BUTTON, "Minimize (localized)", "Minimize"),
+            el(control::BUTTON, "Maximize (localized)", "Maximize"),
+            el(control::BUTTON, "Close (localized)", "Close"),
+        ];
+        let mut window = el(control::WINDOW, "Canvas", "");
+        window.children = vec![title_bar, el(control::BUTTON, "Close", "ClientClose")];
+        let node = to_ax(&window, &start);
+        assert!(!node.chrome);
+        let tb = &node.children[0];
+        assert!(tb.chrome);
+        assert!(tb.children[0].chrome && tb.children[0].children[0].chrome);
+        assert!(tb.children[1].chrome && tb.children[2].chrome && tb.children[3].chrome);
+        assert!(!node.children[1].chrome, "client-area Close button is not chrome");
+
+        // Caption buttons as direct window children, no title-bar container.
+        let mut bare = el(control::WINDOW, "Canvas", "");
+        bare.children = vec![
+            el(control::BUTTON, "Minimize (localized)", "Minimize"),
+            el(control::BUTTON, "Close (localized)", "Close"),
+        ];
+        let node = to_ax(&bare, &start);
+        assert!(node.children[0].chrome && node.children[1].chrome);
     }
 }
