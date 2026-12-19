@@ -591,7 +591,7 @@ pub fn parse_line(
             let value = unquote(value);
             // Validated here, as in the Python parser, so a bad filter is
             // rejected with feedback instead of a silent screenshot turn.
-            const KNOWN_ROLES: &[&str] = &[
+            const CANONICAL_ROLES: &[&str] = &[
                 "button",
                 "checkbox",
                 "radio",
@@ -617,26 +617,42 @@ pub fn parse_line(
                 "document",
                 "terminal",
                 "other",
-                "text_field",
-                "menu_item",
-                "list_item",
+            ];
+            const ROLE_ALIASES: &[(&str, &str)] = &[
+                ("text_field", "field"),
+                ("textbox", "field"),
+                ("searchbox", "searchfield"),
+                ("search_field", "searchfield"),
+                ("menu_item", "menuitem"),
+                ("list_item", "cell"),
             ];
             match key {
                 "roles" => {
-                    let roles: Vec<String> = value
+                    let mut norm: Vec<String> = Vec::new();
+                    let mut unknown: Vec<String> = Vec::new();
+                    for raw_role in value
                         .split(|c: char| c == ',' || c.is_whitespace())
                         .filter(|r| !r.is_empty())
                         .map(|r| r.to_lowercase())
-                        .collect();
-                    let unknown: Vec<&String> = roles.iter().filter(|r| !KNOWN_ROLES.contains(&r.as_str())).collect();
-                    if roles.is_empty() || !unknown.is_empty() {
-                        let bad_roles = unknown.iter().map(|r| r.as_str()).collect::<Vec<_>>().join(", ");
+                    {
+                        let canonical = ROLE_ALIASES
+                            .iter()
+                            .find(|(alias, _)| *alias == raw_role.as_str())
+                            .map_or(raw_role.as_str(), |(_, canon)| *canon);
+                        if !CANONICAL_ROLES.contains(&canonical) {
+                            unknown.push(raw_role);
+                        } else if !norm.iter().any(|existing| existing == canonical) {
+                            norm.push(canonical.to_string());
+                        }
+                    }
+                    if (norm.is_empty() && unknown.is_empty()) || !unknown.is_empty() {
+                        let bad_roles = unknown.join(", ");
                         return bad(format!(
                             "query_ui roles must be known roles, not {}",
                             if bad_roles.is_empty() { "empty" } else { &bad_roles }
                         ));
                     }
-                    filt.insert("roles".into(), json!(roles));
+                    filt.insert("roles".into(), json!(norm));
                 }
                 "text" => {
                     let text = value.trim();
