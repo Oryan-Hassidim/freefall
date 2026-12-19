@@ -1127,7 +1127,7 @@ fn chrome_only_window_recommends_fallback_unless_explicitly_queried() {
 
 #[test]
 fn filtered_query_passes_tree_options_and_does_not_retry_past_deadline() {
-    use freefall_client_core::backend::{Accessibility, TreeOptions};
+    use freefall_client_core::backend::{Accessibility, TreeOptions, TreeRead};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -1147,7 +1147,7 @@ fn filtered_query_passes_tree_options_and_does_not_retry_past_deadline() {
             region: [f64; 4],
             frame: [u32; 2],
             options: TreeOptions,
-        ) -> Result<Vec<AxNode>, String> {
+        ) -> Result<TreeRead, String> {
             self.calls.borrow_mut().push(options);
             if self.sleep_ms > 0 {
                 std::thread::sleep(Duration::from_millis(self.sleep_ms));
@@ -1198,6 +1198,8 @@ fn filtered_query_passes_tree_options_and_does_not_retry_past_deadline() {
     let _ = brain.expect("ax.result");
     let opts = calls.borrow()[0];
     assert!(!opts.read_values);
+    assert!(!opts.outline);
+    assert!(opts.only_visible);
     assert_eq!(opts.max_depth, 5);
     assert!(opts.deadline.is_some());
     let after_q1 = calls.borrow().len();
@@ -1208,7 +1210,8 @@ fn filtered_query_passes_tree_options_and_does_not_retry_past_deadline() {
     let _ = brain.expect("ax.result");
     assert!(calls.borrow()[after_q1].read_values);
 
-    // Exhausted deadline returns ax_timeout without a second walk.
+    // Exhausted materialization deadline (10ms * 6 = 60ms < 80ms sleep) returns
+    // ax_timeout without a second walk.
     let (client_end, brain_end) = mem_pair();
     let (mut backends, _h) = fakes::backends(Some(APP));
     let calls = Rc::new(RefCell::new(Vec::new()));
@@ -1234,11 +1237,137 @@ fn filtered_query_passes_tree_options_and_does_not_retry_past_deadline() {
     brain.expect("media.frame.meta");
     brain.expect("ax.elements");
 
-    brain.say("ax.query", json!({"query_id": "q3", "timeout_ms": 50}));
+    brain.say("ax.query", json!({"query_id": "q3", "timeout_ms": 10}));
     c.pump(T).unwrap();
     let res = brain.expect("ax.result");
     assert_eq!(calls.borrow().len(), 1, "must not retry after deadline expires");
     assert_eq!(res["error"], json!("ax_timeout"));
     assert_eq!(res["truncated"], json!(true));
     assert_eq!(res["fallback_recommended"], json!(true));
+}
+
+#[test]
+fn filtered_query_separate_budget_and_partial_truncation() {
+    use freefall_client_core::backend::{Accessibility, TreeOptions, TreeRead};
+
+    struct ScriptedReadAx {
+        read: TreeRead,
+        sleep_ms: u64,
+    }
+
+    impl Accessibility for ScriptedReadAx {
+        fn tree(&mut self, _target: TargetBinding, _region: [f64; 4], _frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
+            Ok(Vec::new())
+        }
+        fn tree_with_options(
+            &mut self,
+            _target: TargetBinding,
+            _region: [f64; 4],
+            _frame: [u32; 2],
+            _options: TreeOptions,
+        ) -> Result<TreeRead, String> {
+            if self.sleep_ms > 0 {
+                std::thread::sleep(Duration::from_millis(self.sleep_ms));
+            }
+            Ok(self.read.clone())
+        }
+        fn act(&mut self, _t: TargetBinding, _e: &AxElement, _a: &AxAction) -> Result<&'static str, String> {
+            Err("unused".into())
+        }
+    }
+
+    let make = |sid: &str, read: TreeRead, sleep_ms: u64| {
+        let (client_end, brain_end) = mem_pair();
+        let (mut backends, _h) = fakes::backends(Some(APP));
+        backends.ax = Box::new(ScriptedReadAx { read, sleep_ms });
+        let mut cfg = ClientConfig::new("freefall-test/0.1");
+        cfg.mode = Mode::DryRun;
+        cfg.scope = CaptureScope::Private {
+            display: 1,
+            binding: APP,
+            name: "FixtureApp".into(),
+        };
+        let mut brain = Brain(brain_end);
+        brain.say("session.created", json!({"session": sid, "brain": "freefall/0.2"}));
+        let mut c = Client::new(cfg, client_end, backends);
+        c.start(Duration::from_secs(1)).unwrap();
+        brain.expect("session.create");
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        brain.expect("ax.elements");
+        (c, brain)
+    };
+
+    let win = AxNode {
+        role: "window".into(),
+        title: Some("Article".into()),
+        enabled: true,
+        owner: Some(APP),
+        rect: [0, 0, 1280, 800],
+        ..Default::default()
+    };
+    let heading = AxNode {
+        role: "heading".into(),
+        title: Some("Biography".into()),
+        enabled: true,
+        owner: Some(APP),
+        rect: [20, 200, 300, 30],
+        ..Default::default()
+    };
+    let mut full = win.clone();
+    full.children = vec![heading];
+
+    // 1. Slow materialization (100ms) > timeout_ms (50ms), but within materialization
+    //    budget (300ms): succeeds with fresh filtering budget and no error.
+    let (mut c, mut brain) = make(
+        "s_sep",
+        TreeRead {
+            nodes: vec![full],
+            truncated: false,
+            timed_out: false,
+        },
+        100,
+    );
+    brain.say("ax.query", json!({"query_id": "q1", "outline": true, "timeout_ms": 50}));
+    c.pump(T).unwrap();
+    let res = brain.expect("ax.result");
+    assert_eq!(res["error"], json!(null));
+    assert_eq!(res["truncated"], json!(false));
+    assert_eq!(res["fallback_recommended"], json!(false));
+    assert_eq!(res["matches"].as_array().unwrap().len(), 2);
+
+    // 2. Partial window-only read flagged truncated/timed_out returns truncated=true, error=null.
+    let (mut c, mut brain) = make(
+        "s_part",
+        TreeRead {
+            nodes: vec![win.clone()],
+            truncated: true,
+            timed_out: true,
+        },
+        0,
+    );
+    brain.say("ax.query", json!({"query_id": "q2", "outline": true, "timeout_ms": 50}));
+    c.pump(T).unwrap();
+    let res = brain.expect("ax.result");
+    assert_eq!(res["truncated"], json!(true));
+    assert_eq!(res["error"], json!(null));
+    assert_eq!(res["matches"].as_array().unwrap().len(), 1);
+
+    // 3. Exceeded materialize_deadline with window-only read and read.truncated=false still sets truncated=true.
+    let (mut c, mut brain) = make(
+        "s_over",
+        TreeRead {
+            nodes: vec![win],
+            truncated: false,
+            timed_out: false,
+        },
+        80,
+    );
+    brain.say("ax.query", json!({"query_id": "q3", "outline": true, "timeout_ms": 10}));
+    c.pump(T).unwrap();
+    let res = brain.expect("ax.result");
+    assert_eq!(res["truncated"], json!(true));
+    assert_eq!(res["error"], json!(null));
+    assert_eq!(res["matches"].as_array().unwrap().len(), 1);
 }

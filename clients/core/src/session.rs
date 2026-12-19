@@ -208,8 +208,8 @@ impl<T: Transport> Client<T> {
     /// build their accessibility tree lazily on first touch).
     fn answer_filtered_query(&mut self, q: &AxQuery, app: Option<String>) -> Result<(), String> {
         let t0 = Instant::now();
-        let timeout = Duration::from_millis(q.timeout_ms.unwrap_or(700) as u64);
-        let deadline = t0 + timeout;
+        let (materialize_budget, filter_budget) = crate::query::budgets(q.timeout_ms);
+        let materialize_deadline = t0 + materialize_budget;
         let mut result = AxResult {
             query_id: q.query_id.clone(),
             app: app.clone(),
@@ -236,32 +236,50 @@ impl<T: Transport> Client<T> {
         match (self.binding(), self.frames.back().map(|(_, m)| *m)) {
             (Some(target), Some(m)) => {
                 result.frame = Some(m.frame);
+                let outline = q.outline == Some(true);
                 let opts = TreeOptions {
-                    read_values: crate::query::needs_values(q),
+                    read_values: !outline && crate::query::needs_values(q),
                     max_depth: q.max_depth.unwrap_or(24).clamp(1, 32) as usize,
-                    deadline: Some(deadline),
+                    deadline: Some(materialize_deadline),
+                    outline,
+                    only_visible: !outline && q.only_visible.unwrap_or(true),
                 };
                 let mut outcome = None;
                 for attempt in 0..2 {
                     if attempt > 0 {
-                        // Lazy tree: give it a moment, still inside the deadline.
+                        // Lazy tree: give it a moment, still inside the materialization deadline.
                         const MIN_RETRY_LEFT: Duration = Duration::from_millis(20);
-                        let left = deadline.saturating_duration_since(Instant::now());
+                        let left = materialize_deadline.saturating_duration_since(Instant::now());
                         if left < MIN_RETRY_LEFT {
                             break;
                         }
                         std::thread::sleep(left.min(Duration::from_millis(50)));
-                        if Instant::now() >= deadline {
+                        if Instant::now() >= materialize_deadline {
                             break;
                         }
                     }
                     match self.b.ax.tree_with_options(target, m.region, m.frame, opts) {
-                        Ok(tree) => {
-                            let out = crate::query::run_query(&tree, target, m.frame, q, deadline);
+                        Ok(read) => {
+                            let backend_timed_out = read.timed_out || Instant::now() >= materialize_deadline;
+                            let filter_deadline = Instant::now() + filter_budget;
+                            let mut out = crate::query::run_query(&read.nodes, target, m.frame, q, filter_deadline);
+                            if read.truncated {
+                                out.truncated = true;
+                            }
+                            if backend_timed_out && out.matches.is_empty() {
+                                out.truncated = true;
+                                out.fallback_recommended = true;
+                                out.error = Some("ax_timeout".into());
+                            } else if backend_timed_out && outline && out.matches.iter().all(|m| m.role == "window") {
+                                // Never return a window-only outline on budget expiry without truncated=true.
+                                out.truncated = true;
+                            }
                             let retry = out.matches.is_empty()
                                 && out.fallback_recommended
                                 && out.error.is_none()
-                                && Instant::now() < deadline;
+                                && !read.truncated
+                                && !backend_timed_out
+                                && Instant::now() < materialize_deadline;
                             outcome = Some(out);
                             if !retry {
                                 break;

@@ -173,6 +173,10 @@ def normalize_query_filter(raw: dict | None) -> dict:
         # cell without the planner remembering to add `all`. An explicit
         # only_interactive still wins.
         out["only_interactive"] = False
+    if out.get("outline") and "only_visible" not in raw:
+        # Full-page outline: headings and landmarks below the fold are the
+        # value, so do not viewport-limit outline by default.
+        out["only_visible"] = False
     for key, lo, hi in (("max_depth", 1, 32), ("max_results", 1, MAX_ELEMENTS), ("timeout_ms", 50, 5000)):
         value = raw.get(key, QUERY_DEFAULTS[key])
         if type(value) is not int or not lo <= value <= hi:
@@ -223,7 +227,7 @@ def parse_query_result(data: dict, filt: dict) -> dict:
         x, y, w, h = bounds
         if w <= 0 or h <= 0:
             continue
-        if filt.get("only_visible") and fw and not (0 <= x + w // 2 < fw and 0 <= y + h // 2 < fh):
+        if filt.get("only_visible") and not filt.get("outline") and fw and not (0 <= x + w // 2 < fw and 0 <= y + h // 2 < fh):
             continue  # not on the frame: the model cannot act on it
         states = [s for s in m.get("states") or [] if s in QUERY_STATES]
         actions = [a for a in m.get("supported_actions") or [] if a in QUERY_ACTIONS]
