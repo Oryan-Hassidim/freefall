@@ -1832,18 +1832,6 @@ class Brain:
                 for filt in filters:
                     try:
                         res = await self.query_ui(filt)
-                        for _retry in range(2):
-                            if res is None or res.get("error") != "ax_timeout":
-                                break
-                            # Retry before vision: a timeout usually means the
-                            # query landed while the client was mid-capture or
-                            # the app was navigating (hands-on Wikipedia runs:
-                            # turns timed out during page load, then the same
-                            # query answered in ~90 ms). A screenshot turn costs
-                            # far more than another query wait; the pause lets
-                            # the client finish its capture tick first.
-                            await asyncio.sleep(0.5)
-                            res = await self.query_ui(filt)
                     except Exception as exc:  # a failed query falls back to vision
                         self._log("query_ui", turn=turn, error=type(exc).__name__, screenshot_sent=True)
                         res = {"elements": [], "error": type(exc).__name__, "fallback_recommended": True}

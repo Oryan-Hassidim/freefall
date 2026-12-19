@@ -570,7 +570,12 @@ pub fn parse_line(
                 tail = strip(&tail[3..]);
                 continue;
             }
-            let Some((key, after)) = ["roles", "text", "max"]
+            if tail == "outline" || tail.starts_with("outline ") {
+                filt.insert("outline".into(), json!(true));
+                tail = strip(&tail[7..]);
+                continue;
+            }
+            let Some((key, after)) = ["roles", "text", "within", "max"]
                 .iter()
                 .find_map(|k| tail.strip_prefix(&format!("{k}=")).map(|a| (*k, a)))
             else {
@@ -616,6 +621,17 @@ pub fn parse_line(
                 "group",
                 "document",
                 "terminal",
+                "heading",
+                "navigation",
+                "main",
+                "banner",
+                "contentinfo",
+                "complementary",
+                "region",
+                "form",
+                "table",
+                "list",
+                "search",
                 "other",
             ];
             const ROLE_ALIASES: &[(&str, &str)] = &[
@@ -663,7 +679,19 @@ pub fn parse_line(
                     if text.is_empty() || text.chars().count() > 200 {
                         return bad("query_ui text= needs 1-200 chars".into());
                     }
-                    filt.insert("text_contains".into(), json!(text));
+                    let terms: Vec<&str> = text.split('|').map(str::trim).filter(|t| !t.is_empty()).collect();
+                    if terms.len() > 1 {
+                        filt.insert("text_contains_any".into(), json!(terms));
+                    } else {
+                        filt.insert("text_contains".into(), json!(text));
+                    }
+                }
+                "within" => {
+                    let within = value.trim();
+                    if within.is_empty() || within.chars().count() > 80 {
+                        return bad("query_ui within= needs 1-80 chars".into());
+                    }
+                    filt.insert("within".into(), json!(within));
                 }
                 _ => match value.parse::<i64>() {
                     Ok(n) if (1..=150).contains(&n) => {

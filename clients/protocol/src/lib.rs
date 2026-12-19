@@ -340,6 +340,10 @@ pub struct AxQueryElement {
     pub bounds: [i64; 4],
     pub states: Vec<String>,
     pub supported_actions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -471,6 +475,12 @@ pub struct AxQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_contains: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_contains_any: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outline: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub within: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub only_visible: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub only_interactive: Option<bool>,
@@ -488,6 +498,9 @@ impl AxQuery {
         self.app_name.is_some()
             || self.roles.is_some()
             || self.text_contains.is_some()
+            || self.text_contains_any.is_some()
+            || self.outline.is_some()
+            || self.within.is_some()
             || self.only_visible.is_some()
             || self.only_interactive.is_some()
             || self.max_depth.is_some()

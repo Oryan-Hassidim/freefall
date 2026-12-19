@@ -347,7 +347,7 @@
     "AXQueryRole": {
       "description": "Normalized role of a filtered ax.query match. Platform roles are mapped down to these; unfiltered ax.query and ax.elements keep platform roles.",
       "type": "string",
-      "enum": ["button", "checkbox", "radio", "menuitem", "menubutton", "popupbutton", "link", "disclosure", "tab", "field", "textarea", "searchfield", "combobox", "cell", "row", "slider", "incrementor", "colorwell", "text", "image", "window", "group", "document", "terminal", "other"]
+      "enum": ["button", "checkbox", "radio", "menuitem", "menubutton", "popupbutton", "link", "disclosure", "tab", "field", "textarea", "searchfield", "combobox", "cell", "row", "slider", "incrementor", "colorwell", "text", "image", "window", "group", "document", "terminal", "heading", "navigation", "main", "banner", "contentinfo", "complementary", "region", "form", "table", "list", "search", "other"]
     },
     "AXQueryState": {
       "type": "string",
@@ -370,6 +370,8 @@
         "placeholder": {"type": "string", "maxLength": 200},
         "help": {"type": "string", "maxLength": 200, "description": "AX help text (tooltip), as on AXElement."},
         "ancestor": {"type": "string", "maxLength": 200, "description": "For an element with no name: its nearest named ancestor (not a window), as on AXElement."},
+        "depth": {"type": "integer", "minimum": 0, "maximum": 32, "description": "Semantic depth in an outline result (0 = window/document); absent on flat matches."},
+        "summary": {"type": "string", "maxLength": 120, "description": "Outline node descendant counts, e.g. 38 links, 2 fields."},
         "dialog": {"type": "string", "maxLength": 200, "description": "The title and text of the sheet, dialog or alert the element sits in, as on AXElement: the safety gate reads it."},
         "value": {"type": "string", "maxLength": 200},
         "bounds": {"$ref": "#/$defs/Rect"},
@@ -583,6 +585,9 @@
         "app_name": {"type": "string", "minLength": 1, "maxLength": 256},
         "roles": {"type": "array", "minItems": 1, "maxItems": 25, "uniqueItems": true, "items": {"$ref": "#/$defs/AXQueryRole"}},
         "text_contains": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Case-insensitive substring over the element name, label and value. Secure subtrees are excluded before matching."},
+        "text_contains_any": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"type": "string", "minLength": 1, "maxLength": 80}, "description": "Several case-insensitive substrings matched in one native walk (OR): one query can look for a heading, a label and a value at once instead of three round trips. Exact matches rank before substring matches before the max_results cap."},
+        "outline": {"type": "boolean", "description": "Return the semantic skeleton instead of matches: window/document, landmarks, headings, named sections, tables/lists/forms as single nodes with descendant counts; unnamed wrapper groups are pruned and children promoted. Drill in afterwards with within."},
+        "within": {"type": "string", "minLength": 1, "maxLength": 80, "description": "Restrict the query to the subtree of the best-matching named section (from an outline), instead of the whole bound target."},
         "only_visible": {"type": "boolean", "default": true},
         "only_interactive": {"type": "boolean", "default": true},
         "max_depth": {"type": "integer", "minimum": 1, "maximum": 32, "default": 24},

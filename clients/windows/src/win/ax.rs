@@ -61,6 +61,15 @@ fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
 
 /// A cached boolean property; false when it is not cached, not supported or
 /// not a boolean.
+unsafe fn cached_string(e: &IUIAutomationElement, id: i32) -> String {
+    // SAFETY: a cached read on an element from this thread's UIA client.
+    unsafe { e.GetCachedPropertyValue(UIA_PROPERTY_ID(id)) }
+        .ok()
+        .and_then(|v| windows::core::BSTR::try_from(&v).ok())
+        .map(|b| b.to_string())
+        .unwrap_or_default()
+}
+
 unsafe fn cached_bool(e: &IUIAutomationElement, id: i32) -> bool {
     // SAFETY: a cached read on an element from this thread's UIA client.
     unsafe { e.GetCachedPropertyValue(UIA_PROPERTY_ID(id)) }
@@ -136,6 +145,7 @@ impl WinAx {
                 class_name: e.CachedClassName().map(|s| s.to_string()).unwrap_or_default(),
                 is_dialog: cached_bool(e, property::IS_DIALOG),
                 is_modal: cached_bool(e, property::WINDOW_IS_MODAL),
+                aria_role: cached_string(e, property::ARIA_ROLE),
                 // Screen rect for now; mapped to frame pixels by `tree`.
                 rect: [
                     r.left as i64,

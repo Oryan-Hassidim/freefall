@@ -108,7 +108,7 @@ pub fn needs_values(q: &AxQuery) -> bool {
     if !roles_allow_field {
         return false;
     }
-    q.text_contains.is_some() || q.roles.is_some() || q.only_interactive == Some(false)
+    q.text_contains.is_some() || q.text_contains_any.is_some() || q.roles.is_some() || q.only_interactive == Some(false)
 }
 
 fn id_is(n: &AxNode, ids: &[&str]) -> bool {
@@ -141,6 +141,178 @@ fn has_caption_siblings(children: &[AxNode]) -> bool {
         .any(|c| c.role == "button" && id_is(c, &["minimize", "maximize", "restore"]))
 }
 
+/// Semantic skeleton (`query_ui outline`): how a person reads a screen —
+/// structure first, then drill in. Keeps window/document, landmarks,
+/// headings, dialogs and named sections; unnamed wrapper groups are pruned
+/// and their children promoted, so a thousand divs become the sections a
+/// human would name. Each node carries descendant counts instead of its
+/// content. `within` restricts any query to one named section's subtree.
+const SEMANTIC: [&str; 15] = [
+    "window",
+    "document",
+    "terminal",
+    "heading",
+    "navigation",
+    "main",
+    "banner",
+    "contentinfo",
+    "complementary",
+    "region",
+    "form",
+    "table",
+    "list",
+    "search",
+    "group",
+];
+
+fn node_name(n: &AxNode) -> Option<String> {
+    [&n.title, &n.label, &n.placeholder]
+        .into_iter()
+        .flatten()
+        .find(|s| !s.trim().is_empty())
+        .cloned()
+}
+
+fn find_within<'a>(roots: &[&'a AxNode], needle: &str, binding: TargetBinding) -> Option<&'a AxNode> {
+    let needle = needle.to_lowercase();
+    let mut best: Option<(u8, &AxNode)> = None;
+    let mut stack: Vec<&AxNode> = roots.iter().rev().copied().collect();
+    while let Some(n) = stack.pop() {
+        if n.secure || n.owner != Some(binding) {
+            continue;
+        }
+        if let Some(name) = node_name(n) {
+            let lower = name.to_lowercase();
+            let rank = if lower == needle {
+                Some(0)
+            } else if lower.starts_with(&needle) {
+                Some(1)
+            } else if lower.contains(&needle) {
+                Some(2)
+            } else {
+                None
+            };
+            if let Some(rank) = rank {
+                if best.is_none_or(|(r, _)| rank < r) {
+                    best = Some((rank, n));
+                }
+                if rank == 0 {
+                    break;
+                }
+            }
+        }
+        stack.extend(n.children.iter().rev());
+    }
+    best.map(|(_, n)| n)
+}
+
+fn descendant_summary(n: &AxNode, binding: TargetBinding) -> Option<String> {
+    let (mut links, mut buttons, mut fields, mut headings, mut rows) = (0, 0, 0, 0, 0);
+    let mut stack: Vec<&AxNode> = n.children.iter().collect();
+    while let Some(c) = stack.pop() {
+        if c.secure || c.owner != Some(binding) {
+            continue;
+        }
+        match c.role.as_str() {
+            "link" => links += 1,
+            "button" | "checkbox" | "radio" | "tab" | "menuitem" => buttons += 1,
+            "field" | "textarea" | "searchfield" | "combobox" => fields += 1,
+            "heading" => headings += 1,
+            "row" | "cell" => rows += 1,
+            _ => {}
+        }
+        stack.extend(c.children.iter());
+    }
+    let parts: Vec<String> = [
+        (headings, "headings"),
+        (links, "links"),
+        (buttons, "controls"),
+        (fields, "fields"),
+        (rows, "rows"),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, label)| format!("{count} {label}"))
+    .collect();
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+fn run_outline(
+    roots: &[&AxNode],
+    binding: TargetBinding,
+    frame: [u32; 2],
+    max_results: usize,
+    deadline: Instant,
+) -> QueryOutcome {
+    let mut matches: Vec<AxQueryElement> = Vec::new();
+    let mut truncated = false;
+    let mut visited = 0usize;
+    // (node, semantic depth, dialog text)
+    let mut stack: Vec<(&AxNode, u32, Option<String>)> = roots.iter().rev().map(|n| (*n, 0, None)).collect();
+    while let Some((n, depth, dialog)) = stack.pop() {
+        visited += 1;
+        if visited > MAX_VISITED || (visited % 64 == 0 && Instant::now() >= deadline) {
+            truncated = true;
+            break;
+        }
+        if n.secure || n.owner != Some(binding) || n.chrome {
+            continue;
+        }
+        let name = node_name(n);
+        let semantic = n.dialog
+            || (SEMANTIC.contains(&n.role.as_str())
+                && (n.role != "group" || name.is_some())
+                && (name.is_some() || matches!(n.role.as_str(), "window" | "document" | "main")));
+        let child_depth = if semantic { depth + 1 } else { depth };
+        let child_dialog = if n.dialog {
+            Some(dialog_text(n, binding))
+                .filter(|t| !t.is_empty())
+                .or(dialog.clone())
+        } else {
+            dialog.clone()
+        };
+        if semantic {
+            if matches.len() >= max_results {
+                truncated = true;
+                break;
+            }
+            let visible = n.rect[2] > 0 && n.rect[3] > 0;
+            matches.push(AxQueryElement {
+                id: matches.len() as u32 + 1,
+                role: if n.dialog && n.role == "group" {
+                    "region".into()
+                } else {
+                    n.role.clone()
+                },
+                name: name.as_deref().map(clip).filter(|v| !v.is_empty()),
+                label: None,
+                placeholder: None,
+                help: None,
+                ancestor: None,
+                dialog: dialog.clone(),
+                value: None,
+                bounds: n.rect,
+                states: vec![
+                    if n.enabled { "enabled" } else { "disabled" }.into(),
+                    if visible { "visible" } else { "hidden" }.into(),
+                ],
+                supported_actions: actions(&n.role),
+                depth: Some(depth),
+                summary: descendant_summary(n, binding),
+            });
+            let _ = frame;
+        }
+        stack.extend(n.children.iter().rev().map(|c| (c, child_depth, child_dialog.clone())));
+    }
+    let error = (matches.is_empty()).then(|| "ax_unavailable".to_string());
+    QueryOutcome {
+        fallback_recommended: error.is_some(),
+        matches,
+        truncated,
+        error,
+    }
+}
+
 /// Run a filtered query over `roots` (the bound target's tree, rects in
 /// frame pixels). `deadline` bounds the walk; on expiry partial matches
 /// return with `truncated`, or `ax_timeout` when there are none.
@@ -151,12 +323,34 @@ pub fn run_query(
     q: &AxQuery,
     deadline: Instant,
 ) -> QueryOutcome {
+    let max_results_early = (q.max_results.unwrap_or(40) as usize).clamp(1, 150);
+    let scoped: Vec<&AxNode> = match &q.within {
+        Some(within) => find_within(&roots.iter().collect::<Vec<_>>(), within, binding)
+            .map(|n| vec![n])
+            .unwrap_or_default(),
+        None => roots.iter().collect(),
+    };
+    if q.outline == Some(true) {
+        return run_outline(&scoped, binding, frame, max_results_early, deadline);
+    }
+    let roots_owned: Vec<AxNode> = scoped.iter().map(|n| (*n).clone()).collect();
+    let roots: &[AxNode] = &roots_owned;
     let only_visible = q.only_visible.unwrap_or(true);
     let only_interactive = q.only_interactive.unwrap_or(true);
     let max_depth = (q.max_depth.unwrap_or(24) as usize).min(32);
     let max_results = (q.max_results.unwrap_or(40) as usize).clamp(1, 150);
-    let needle = q.text_contains.as_deref().map(|t| t.to_lowercase());
+    // One walk, several needles: text_contains_any lets a single query
+    // look for a heading, a label and a value at once. Matches are ranked
+    // exact > prefix > substring (then term order) before the cap, so a
+    // common substring cannot crowd out the exact heading asked for.
+    let needles: Vec<String> = q
+        .text_contains
+        .iter()
+        .chain(q.text_contains_any.iter().flatten())
+        .map(|t| t.to_lowercase())
+        .collect();
     let mut matches: Vec<AxQueryElement> = Vec::new();
+    let mut ranks: Vec<(u8, usize)> = Vec::new();
     let mut truncated = false;
     let mut timed_out = false;
     // Nodes that passed visibility/interactive before role/text filtering,
@@ -199,17 +393,41 @@ pub fn run_query(
                 relevant += 1;
             }
             let role_ok = q.roles.as_ref().is_none_or(|roles| roles.iter().any(|r| r == &n.role));
-            let text_ok = needle.as_ref().is_none_or(|needle| {
-                [&n.title, &n.label, &n.placeholder, &n.id, &n.value]
+            let rank = if needles.is_empty() {
+                Some((2, 0))
+            } else {
+                let fields: Vec<String> = [&n.title, &n.label, &n.placeholder, &n.id, &n.value]
                     .into_iter()
                     .flatten()
-                    .any(|s| s.to_lowercase().contains(needle.as_str()))
-            });
-            if role_ok && text_ok && (name.is_some() || interactive) {
-                if matches.len() >= max_results {
+                    .map(|s| s.to_lowercase())
+                    .collect();
+                needles
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, needle)| {
+                        fields
+                            .iter()
+                            .filter_map(|f| {
+                                if f == needle {
+                                    Some((0, i))
+                                } else if f.starts_with(needle.as_str()) {
+                                    Some((1, i))
+                                } else if f.contains(needle.as_str()) {
+                                    Some((2, i))
+                                } else {
+                                    None
+                                }
+                            })
+                            .min()
+                    })
+                    .min()
+            };
+            if role_ok && rank.is_some() && (name.is_some() || interactive) {
+                if matches.len() >= 150 {
                     truncated = true;
                     break;
                 }
+                ranks.push(rank.unwrap());
                 let mut states = vec![if n.enabled { "enabled" } else { "disabled" }.to_string()];
                 if visible {
                     states.push("visible".to_string());
@@ -235,6 +453,8 @@ pub fn run_query(
                     bounds: n.rect,
                     states,
                     supported_actions: actions(&n.role),
+                    depth: None,
+                    summary: None,
                 });
             }
         }
@@ -276,7 +496,17 @@ pub fn run_query(
     // Chrome stays matchable: an explicit text query that found its chrome
     // control (e.g. text "close") is a success, not a fallback case. A
     // chrome-only tree under any other query still recommends vision.
-    let explicit_hit = q.text_contains.is_some() && !matches.is_empty();
+    if matches.len() > max_results {
+        let mut paired: Vec<((u8, usize), AxQueryElement)> = ranks.into_iter().zip(matches).collect();
+        paired.sort_by_key(|(rank, _)| *rank);
+        paired.truncate(max_results);
+        matches = paired.into_iter().map(|(_, m)| m).collect();
+        for (i, m) in matches.iter_mut().enumerate() {
+            m.id = i as u32 + 1;
+        }
+        truncated = true;
+    }
+    let explicit_hit = !needles.is_empty() && !matches.is_empty();
     let fallback_recommended = error.is_some() || (relevant == 0 && !explicit_hit);
     QueryOutcome {
         matches,
@@ -315,6 +545,9 @@ mod tests {
             app_name: None,
             roles: None,
             text_contains: None,
+            text_contains_any: None,
+            outline: None,
+            within: None,
             only_visible: Some(true),
             only_interactive: Some(true),
             max_depth: Some(12),
@@ -558,6 +791,112 @@ mod tests {
         root.children = vec![close];
         let out = run(&[root], &query());
         assert_eq!(out.matches.len(), 1);
+        assert!(!out.fallback_recommended);
+    }
+    #[test]
+    fn outline_prunes_wrappers_and_within_drills_in() {
+        // div soup: unnamed groups around a document with a heading, a
+        // contents navigation and an infobox table.
+        let mut nav = node("navigation", "Contents", [0, 100, 200, 300]);
+        nav.children = vec![
+            node("link", "Life and career", [0, 110, 100, 20]),
+            node("link", "Legacy", [0, 140, 100, 20]),
+        ];
+        let mut table = node("table", "Infobox", [600, 100, 300, 400]);
+        let mut born = node("row", "Born", [600, 120, 300, 20]);
+        born.children = vec![node("cell", "14 March 1879", [700, 120, 200, 20])];
+        table.children = vec![born];
+        let mut doc = node("document", "Albert Einstein", [0, 0, 1000, 800]);
+        doc.children = vec![
+            node("heading", "Albert Einstein", [200, 20, 400, 40]),
+            nav,
+            table,
+            node("text", "A paragraph nobody asked for", [200, 200, 500, 60]),
+        ];
+        let mut wrap = node("group", "", [0, 0, 1000, 800]);
+        wrap.title = None;
+        let mut wrap2 = wrap.clone();
+        wrap2.children = vec![doc];
+        wrap.children = vec![wrap2];
+        let mut root = node("window", "Albert Einstein - Wikipedia", [0, 0, 1000, 800]);
+        root.children = vec![wrap];
+
+        let mut q = query();
+        q.outline = Some(true);
+        let out = run(&[root.clone()], &q);
+        for m in &out.matches {
+            println!(
+                "{}#{} {} {:?} ({})",
+                "  ".repeat(m.depth.unwrap_or(0) as usize),
+                m.id,
+                m.role,
+                m.name.as_deref().unwrap_or(""),
+                m.summary.as_deref().unwrap_or("-")
+            );
+        }
+        let roles: Vec<&str> = out.matches.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, ["window", "document", "heading", "navigation", "table"]);
+        assert_eq!(out.matches[3].depth, Some(2));
+        assert_eq!(out.matches[3].summary.as_deref(), Some("2 links"));
+        assert!(!out.fallback_recommended);
+
+        // Drill in: only the infobox subtree is searched.
+        let mut q = query();
+        q.within = Some("Infobox".into());
+        q.text_contains = Some("Born".into());
+        q.only_interactive = Some(false);
+        let out = run(&[root], &q);
+        assert_eq!(out.matches.len(), 1);
+        assert_eq!(out.matches[0].name.as_deref(), Some("Born"));
+    }
+    #[test]
+    fn outline_of_a_div_soup_page_reads_like_a_map() {
+        // A realistic page: hundreds of unnamed wrappers, paragraphs and
+        // links around a handful of semantic sections.
+        let wrap = |child: AxNode| {
+            let mut g = node("group", "", [0, 0, 1000, 800]);
+            g.title = None;
+            g.children = vec![child];
+            g
+        };
+        let section = |title: &str, links: usize| {
+            let mut nav = node("navigation", title, [0, 0, 200, 300]);
+            nav.children = (0..links)
+                .map(|i| node("link", &format!("{title} link {i}"), [0, i as i64 * 20, 100, 20]))
+                .collect();
+            wrap(wrap(nav))
+        };
+        let mut main = node("main", "", [200, 0, 800, 800]);
+        main.title = None;
+        main.children = vec![
+            wrap(node("heading", "Albert Einstein", [200, 20, 400, 40])),
+            wrap(node("text", "Long paragraph...", [200, 80, 600, 100])),
+            wrap(node("heading", "Life and career", [200, 200, 300, 30])),
+            wrap(node("text", "More prose...", [200, 240, 600, 100])),
+            wrap(node("heading", "Legacy", [200, 400, 300, 30])),
+        ];
+        let mut doc = node("document", "Albert Einstein", [0, 0, 1000, 800]);
+        doc.children = vec![
+            section("Contents", 38),
+            wrap(main),
+            section("Languages", 235),
+        ];
+        let mut root = node("window", "Albert Einstein - Wikipedia", [0, 0, 1000, 800]);
+        root.children = vec![wrap(wrap(doc))];
+        let mut q = query();
+        q.outline = Some(true);
+        let out = run(&[root], &q);
+        for m in &out.matches {
+            println!(
+                "{}#{} {} {:?} ({})",
+                "  ".repeat(m.depth.unwrap_or(0) as usize),
+                m.id,
+                m.role,
+                m.name.as_deref().unwrap_or(""),
+                m.summary.as_deref().unwrap_or("-")
+            );
+        }
+        assert_eq!(out.matches.len(), 8);
         assert!(!out.fallback_recommended);
     }
 }

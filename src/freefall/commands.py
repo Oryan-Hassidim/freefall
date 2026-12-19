@@ -485,6 +485,17 @@ def parse_line(
             "group",
             "document",
             "terminal",
+            "heading",
+            "navigation",
+            "main",
+            "banner",
+            "contentinfo",
+            "complementary",
+            "region",
+            "form",
+            "table",
+            "list",
+            "search",
             "other",
             "text_field",
             "textbox",
@@ -515,7 +526,7 @@ def parse_line(
         filt: dict[str, Any] = {}
         tail = rest
         while tail:
-            m2 = re.match(r'(roles|text|max)=("[^"]*"|' + "'[^']*'" + r"|\S+)\s*(.*)$", tail, re.S)
+            m2 = re.match(r'(roles|text|within|max)=("[^"]*"|' + "'[^']*'" + r"|\S+)\s*(.*)$", tail, re.S)
             if m2:
                 key, value, tail = m2.group(1), _unquote(m2.group(2)), m2.group(3).strip()
                 if key == "roles":
@@ -527,7 +538,15 @@ def parse_line(
                 elif key == "text":
                     if not 1 <= len(value.strip()) <= 200:
                         return bad("query_ui text= needs 1-200 chars")
-                    filt["text_contains"] = value.strip()
+                    terms = [t.strip() for t in value.split("|") if t.strip()]
+                    if len(terms) > 1:
+                        filt["text_contains_any"] = terms[:8]
+                    else:
+                        filt["text_contains"] = value.strip()
+                elif key == "within":
+                    if not 1 <= len(value.strip()) <= 80:
+                        return bad("query_ui within= needs 1-80 chars")
+                    filt["within"] = value.strip()
                 elif value.isdigit() and 1 <= int(value) <= 150:
                     filt["max_results"] = int(value)
                 else:
@@ -535,8 +554,11 @@ def parse_line(
             elif tail == "all" or tail.startswith("all "):
                 filt["only_interactive"] = False
                 tail = tail[3:].strip()
+            elif tail == "outline" or tail.startswith("outline "):
+                filt["outline"] = True
+                tail = tail[7:].strip()
             else:
-                return bad('query_ui takes roles=button,field, text="search", all, max=N')
+                return bad('query_ui takes outline, within="section", roles=button,field, text="search", all, max=N')
         return Command("query_ui", {"filter": filt}, raw, index)
 
     tokens = [t for t in re.split(r"[\s,]+", rest) if t]

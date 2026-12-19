@@ -64,6 +64,17 @@ QUERY_ROLES = (
     "group",
     "document",
     "terminal",
+    "heading",
+    "navigation",
+    "main",
+    "banner",
+    "contentinfo",
+    "complementary",
+    "region",
+    "form",
+    "table",
+    "list",
+    "search",
     "other",
 )
 QUERY_ROLE_ALIASES = {
@@ -100,6 +111,9 @@ def normalize_query_filter(raw: dict | None) -> dict:
         "app_name",
         "roles",
         "text_contains",
+        "text_contains_any",
+        "outline",
+        "within",
         "only_visible",
         "only_interactive",
         "max_depth",
@@ -131,12 +145,29 @@ def normalize_query_filter(raw: dict | None) -> dict:
         if not isinstance(text, str) or not 1 <= len(text.strip()) <= MAX_TEXT:
             raise ValueError(f"text_contains must be a string of 1-{MAX_TEXT} chars")
         out["text_contains"] = text.strip()
+    any_text = raw.get("text_contains_any")
+    if any_text is not None:
+        if (
+            not isinstance(any_text, (list, tuple))
+            or not 1 <= len(any_text) <= 8
+            or any(not isinstance(t, str) or not 1 <= len(t.strip()) <= 80 for t in any_text)
+        ):
+            raise ValueError("text_contains_any must be 1-8 strings of 1-80 chars")
+        out["text_contains_any"] = [t.strip() for t in any_text]
+    if raw.get("outline") is not None:
+        if not isinstance(raw["outline"], bool):
+            raise ValueError("outline must be a boolean")
+        out["outline"] = raw["outline"]
+    if raw.get("within") is not None:
+        if not isinstance(raw["within"], str) or not 1 <= len(raw["within"].strip()) <= 80:
+            raise ValueError("within must be a string of 1-80 chars")
+        out["within"] = raw["within"].strip()
     for key in ("only_visible", "only_interactive"):
         value = raw.get(key, QUERY_DEFAULTS[key])
         if not isinstance(value, bool):
             raise ValueError(f"{key} must be a boolean")
         out[key] = value
-    if "text_contains" in out and "only_interactive" not in raw:
+    if ("text_contains" in out or "text_contains_any" in out) and "only_interactive" not in raw:
         # Searching for text means searching labels, headings and cells too,
         # not only controls: `query_ui text="Born"` must find the infobox
         # cell without the planner remembering to add `all`. An explicit
@@ -177,7 +208,7 @@ def parse_query_result(data: dict, filt: dict) -> dict:
     fw = fh = None
     if isinstance(frame, list) and len(frame) == 2 and all(_int(v) is not None and v > 0 for v in frame):
         fw, fh = frame
-    roles = set(filt.get("roles") or QUERY_ROLES)
+    roles = set(QUERY_ROLES) if filt.get("outline") else set(filt.get("roles") or QUERY_ROLES)
     out = []
     seen: set[int] = set()
     for m in matches:
@@ -206,10 +237,13 @@ def parse_query_result(data: dict, filt: dict) -> dict:
         # Safety context, as on the element table: the gate reads dialog,
         # ancestor, help, label and placeholder around a match, so a click
         # on "OK" in a delete dialog is classified by the dialog's text.
-        for key in ("name", "label", "placeholder", "help", "ancestor", "dialog", "value"):
+        for key in ("name", "label", "placeholder", "help", "ancestor", "dialog", "value", "summary"):
             v = _clean_text(m.get(key))
             if v:
-                el[key] = v
+                el[key] = v[:120] if key == "summary" else v
+        depth = _int(m.get("depth"))
+        if depth is not None and 0 <= depth <= 32:
+            el["depth"] = depth
         seen.add(mid)
         out.append(el)
         if len(out) >= filt.get("max_results", QUERY_DEFAULTS["max_results"]):
@@ -240,7 +274,7 @@ def query_lines(result: dict, space: str = "pixels") -> list[str]:
         cx, cy = x + w // 2, y + h // 2
         if space == "norm1000" and frame[0] and frame[1]:
             cx, cy = round(cx * 1000 / frame[0]), round(cy * 1000 / frame[1])
-        line = f"#{el['id']} {el['role']}"
+        line = "  " * el.get("depth", 0) + f"#{el['id']} {el['role']}"
         if el.get("name"):
             line += " " + quote(el["name"][:PROMPT_VALUE_CHARS])
         if el.get("value") and el["value"] != el.get("name"):
@@ -252,6 +286,8 @@ def query_lines(result: dict, space: str = "pixels") -> list[str]:
             line += f" in {quote(el['ancestor'][:PROMPT_VALUE_CHARS])}"
         if el.get("dialog"):
             line += f" in dialog {quote(el['dialog'][:PROMPT_VALUE_CHARS])}"
+        if el.get("summary"):
+            line += f" ({el['summary']})"
         out.append(f"{line} @{cx},{cy}")
     return out
 

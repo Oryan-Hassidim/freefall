@@ -222,11 +222,13 @@ How to answer:
 QUERY_PROMPT = """
 Accessibility query (query_ui): most turns list only the app's matching accessibility elements, filtered natively, with no screenshot. That list is your eyes: act on it by clicking the centre (@X,Y) of the element you need, or by keyboard.
 query_ui roles=button,field text="search"   (next turn lists only matching elements; roles and text are optional, add all to include non-interactive elements, max=N to cap the list)
-Roles: button checkbox radio menuitem menubutton popupbutton link disclosure tab field textarea searchfield combobox cell row slider incrementor colorwell text image window group document terminal other. Aliases searchbox, textbox, input and togglebutton also work.
+query_ui outline   (the semantic skeleton: window, document, landmarks, headings, named sections with descendant counts; unnamed wrappers pruned. Start here on a large page, then drill in)
+query_ui within="Infobox" text="Born"   (search only inside that named section)
+Roles: button checkbox radio menuitem menubutton popupbutton link disclosure tab field textarea searchfield combobox cell row slider incrementor colorwell text image window group document terminal heading navigation main banner contentinfo complementary region form table list search other. Aliases searchbox, textbox, input and togglebutton also work.
 You may write up to 3 query_ui lines in one reply; all of them run before the next turn and their results come back together, labelled by query.
 screenshot                                  (next turn gets a screenshot; use it when the task is visual: canvas, images, games, custom-drawn UI, or the element list does not show what you need)
 - Prefer query_ui over screenshot whenever you are looking for a control or text. A screenshot turn also lists the full element table, where press #N / type #N / focus #N work; on a query turn #N is only a list number, so click its @X,Y centre instead.
-- The default list is interactive elements only, so headings, labels and body text are usually missing. When the task is to read or report page content, query for it narrowly first: text="..." also searches non-interactive text (headings, labels, cells), and up to 3 targeted queries can run in one reply. Do not use a bare query_ui all on a large page; reach for screenshot only when targeted queries cannot show it.
+- The default list is interactive elements only, so headings, labels and body text are usually missing. When the task is to read or report page content, query for it narrowly first: text="..." also searches non-interactive text (headings, labels, cells); text="a|b|c" searches several terms in one native walk, and up to 3 targeted queries can run in one reply. Do not use a bare query_ui all on a large page; reach for screenshot only when targeted queries cannot show it.
 """
 
 

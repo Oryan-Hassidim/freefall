@@ -72,7 +72,10 @@ query. Presence of any filter field makes it a filtered query.
 | `query_id` | string | — | Correlation id (existing). |
 | `app_name` | string | — | Assertion, never a selector (see Privacy). |
 | `roles` | string[] | all | Normalized roles to keep (enum below). |
+| `text_contains_any` | string[] | — | Up to 8 substrings matched OR in one native walk; exact matches rank before substring matches before the cap. Planner syntax: `text="a\|b\|c"`. |
 | `text_contains` | string | — | Case-insensitive substring over name/label/value. |
+| `outline` | bool | `false` | Semantic skeleton: window/document, landmarks, headings, named sections with descendant counts (`depth`, `summary`); unnamed wrappers pruned, children promoted. |
+| `within` | string | — | Restrict to the best-matching named section subtree (drill in after an outline). |
 | `only_visible` | bool | `true` | Native visible state and centre inside the frame. |
 | `only_interactive` | bool | `true` | Has a supported action or is focusable/text-entry. When `text_contains` is set and this is omitted, the brain defaults it to `false`: searching for text searches headings, labels and cells too. |
 | `max_depth` | int 1–32 | `24` | Traversal depth cap (window roots are depth 0). |

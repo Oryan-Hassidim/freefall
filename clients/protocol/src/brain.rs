@@ -290,6 +290,10 @@ pub struct AxQueryElement {
     pub bounds: [i64; 4],
     pub states: Vec<String>,
     pub supported_actions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

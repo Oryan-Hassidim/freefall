@@ -30,6 +30,25 @@ pub mod control {
     pub const TITLE_BAR: i32 = 50037;
 }
 
+/// Semantic role from AriaRole when the browser/app provides one: this is
+/// what makes headings and landmarks visible to `query_ui outline`.
+pub fn semantic_role(aria_role: &str) -> Option<&'static str> {
+    match aria_role.trim().to_ascii_lowercase().as_str() {
+        "heading" => Some("heading"),
+        "navigation" => Some("navigation"),
+        "main" => Some("main"),
+        "banner" => Some("banner"),
+        "contentinfo" => Some("contentinfo"),
+        "complementary" => Some("complementary"),
+        "region" => Some("region"),
+        "form" => Some("form"),
+        "table" => Some("table"),
+        "list" => Some("list"),
+        "search" => Some("search"),
+        _ => None,
+    }
+}
+
 pub fn role(control_type: i32) -> &'static str {
     use control::*;
     match control_type {
@@ -70,6 +89,8 @@ pub mod property {
     /// Windows 10 1809 and later; added to the cache request when the
     /// system knows it (an older one refuses the id).
     pub const IS_DIALOG: i32 = 30174;
+    /// UIA_AriaRolePropertyId: "heading", "navigation", "main", ... in browsers.
+    pub const ARIA_ROLE: i32 = 30101;
 
     pub const CACHED: [i32; 8] = [
         BOUNDING_RECTANGLE,
@@ -84,7 +105,7 @@ pub mod property {
 
     /// Cached too, each only when the system accepts it: they tell a dialog
     /// (`uia::is_dialog`), and an unknown one reads as "not a dialog".
-    pub const DIALOG: [i32; 3] = [CLASS_NAME, WINDOW_IS_MODAL, IS_DIALOG];
+    pub const DIALOG: [i32; 4] = [CLASS_NAME, WINDOW_IS_MODAL, IS_DIALOG, ARIA_ROLE];
 }
 
 /// The window class of a classic Win32 dialog box (MessageBox, the common
@@ -150,6 +171,8 @@ pub struct UiaElement {
     pub is_dialog: bool,
     /// UIA_WindowIsModalPropertyId.
     pub is_modal: bool,
+    /// UIA AriaRole ("heading", "navigation", ...), empty when absent.
+    pub aria_role: String,
     pub children: Vec<UiaElement>,
 }
 
@@ -186,7 +209,9 @@ fn to_ax_with_chrome(
     let chrome = container_chrome || is_chrome_caption_button(e) || caption_close;
     let child_caption_siblings = e.children.iter().any(is_chrome_caption_button);
     AxNode {
-        role: role(e.control_type).to_string(),
+        role: semantic_role(&e.aria_role)
+            .unwrap_or_else(|| role(e.control_type))
+            .to_string(),
         title: non_empty(&e.name),
         label: non_empty(&e.help_text),
         placeholder: None,

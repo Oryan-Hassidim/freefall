@@ -212,6 +212,8 @@ fn client_payloads_fit_the_spec() {
                 bounds: [1, 2, 3, 4],
                 states: vec!["enabled".into(), "visible".into()],
                 supported_actions: vec!["press".into()],
+                depth: None,
+                summary: None,
             }]),
             elapsed_ms: Some(1.5),
             truncated: Some(false),

@@ -252,6 +252,9 @@ public struct AXQuery: Codable, Equatable, Sendable {
     public var app_name: String?
     public var roles: [String]?
     public var text_contains: String?
+    public var text_contains_any: [String]?
+    public var outline: Bool?
+    public var within: String?
     public var only_visible: Bool?
     public var only_interactive: Bool?
     public var max_depth: Int?
@@ -259,7 +262,7 @@ public struct AXQuery: Codable, Equatable, Sendable {
     public var timeout_ms: Int?
 
     public var filtered: Bool {
-        app_name != nil || roles != nil || text_contains != nil || only_visible != nil
+        app_name != nil || roles != nil || text_contains != nil || text_contains_any != nil || outline != nil || within != nil || only_visible != nil
             || only_interactive != nil || max_depth != nil || max_results != nil || timeout_ms != nil
     }
 }
@@ -283,6 +286,8 @@ public struct AXQueryElement: Codable, Equatable, Sendable {
     public var bounds: [Int]
     public var states: [String]
     public var supported_actions: [String]
+    public var depth: Int?
+    public var summary: String?
     public init(id: Int, role: String, name: String? = nil, label: String? = nil,
                 placeholder: String? = nil, help: String? = nil, ancestor: String? = nil,
                 dialog: String? = nil, value: String? = nil,

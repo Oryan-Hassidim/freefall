@@ -51,12 +51,14 @@ public enum AXFilteredQuery {
         case "AXSlider": return "slider"
         case "AXIncrementor": return "incrementor"
         case "AXColorWell": return "colorwell"
+        case "AXHeading": return "heading"
         case "AXStaticText": return "text"
         case "AXImage": return "image"
         case "AXWindow": return "window"
+        case "AXList", "AXOutline": return "list"
+        case "AXTable": return "table"
         case "AXGroup", "AXScrollArea", "AXSplitGroup", "AXLayoutArea",
-             "AXToolbar", "AXTabGroup", "AXList", "AXTable", "AXOutline",
-             "AXMenu", "AXMenuBar":
+             "AXToolbar", "AXTabGroup", "AXMenu", "AXMenuBar":
             return "group"
         case "AXWebArea", "AXDocument": return "document"
         default: return "other"
@@ -113,7 +115,7 @@ public enum AXFilteredQuery {
         let onlyInteractive = q.only_interactive ?? true
         let maxDepth = min(max(q.max_depth ?? 24, 1), 32)
         let maxResults = min(max(q.max_results ?? 40, 1), 150)
-        let needle = q.text_contains?.lowercased()
+        let needles = ([q.text_contains].compactMap { $0 } + (q.text_contains_any ?? [])).map { $0.lowercased() }
         let root = AXNode.application(pid: app.processIdentifier)
         AXUIElementSetMessagingTimeout(root.element, Float(max(0.05, min(0.25, deadline.timeIntervalSinceNow))))
         let windows = root.allWindows
@@ -148,7 +150,11 @@ public enum AXFilteredQuery {
             let centreOnFrame = f.map { m.toShot($0.midX, $0.midY) != nil } ?? false
             let visible = (f.map { $0.width > 1 && $0.height > 1 } ?? false) && centreOnFrame
             let isInteractive = interactive.contains(canonical)
-            if bounds != nil, (!onlyVisible || visible), (!onlyInteractive || isInteractive) {
+            let semantic: Set<String> = ["window", "document", "terminal", "heading", "navigation",
+                "main", "banner", "contentinfo", "complementary", "region", "form", "table", "list", "search"]
+            let outlineOK = q.outline == true && (semantic.contains(canonical) || canonical == "group")
+            if bounds != nil, (!onlyVisible || visible || outlineOK),
+               (!onlyInteractive || isInteractive || outlineOK) {
                 relevant += 1
                 let roleOK = q.roles?.contains(canonical) ?? true
                 if roleOK {
@@ -158,11 +164,16 @@ public enum AXFilteredQuery {
                     let value = n.value ?? ""
                     let name = [title, label, placeholder, help, n.identifier]
                         .first(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty })
-                    let textOK = needle.map { needle in
+                    let textOK = needles.isEmpty || needles.contains { needle in
                         [title, label, placeholder, help, n.identifier, value]
                             .contains { $0.lowercased().contains(needle) }
+                    }
+                    let withinOK = q.within.map { w in
+                        [title, label, ancestor, dialog].contains {
+                            $0.lowercased().contains(w.lowercased())
+                        }
                     } ?? true
-                    if textOK, name != nil || isInteractive {
+                    if textOK, withinOK, name != nil || isInteractive || outlineOK {
                         if out.matches.count >= maxResults {
                             out.truncated = true
                             break

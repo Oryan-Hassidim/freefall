@@ -437,25 +437,6 @@ def test_rejected_line_feedback_on_text_only_turn_names_query_not_screenshot():
     assert "new screenshot" not in ctx
 
 
-def test_ax_timeout_retries_before_screenshot_fallback():
-    # Hands-on Wikipedia run: the pre-query timed out while the page was
-    # navigating and the turn fell back to a screenshot, twice. A timeout
-    # is transient (client mid-capture / app mid-navigation), so the brain
-    # retries the same filter before paying for a screenshot turn.
-    calls = []
-
-    async def query_ui(filt):
-        calls.append(filt)
-        if len(calls) <= 2:
-            return {"elements": [], "error": "ax_timeout", "fallback_recommended": True}
-        return result()
-
-    brain, provider = make_brain(['done "ok"\n'], query_ui)
-    out = asyncio.run(brain.run("find the article"))
-    assert out.status == "done"
-    assert len(calls) == 3
-    assert [c["images"] for c in provider.calls] == [0]
-
 
 def test_text_search_includes_non_interactive_by_default():
     # Reading page content: `query_ui text="Born"` must find the infobox
@@ -463,3 +444,14 @@ def test_text_search_includes_non_interactive_by_default():
     assert normalize_query_filter({"text_contains": "Born"})["only_interactive"] is False
     assert normalize_query_filter({"text_contains": "Born", "only_interactive": True})["only_interactive"] is True
     assert normalize_query_filter({})["only_interactive"] is True
+
+
+def test_text_contains_any_normalizes_and_reads_text():
+    filt = normalize_query_filter({"text_contains_any": ["Born", "Legacy"]})
+    assert filt["text_contains_any"] == ["Born", "Legacy"]
+    assert filt["only_interactive"] is False
+
+
+def test_outline_and_within_normalize():
+    filt = normalize_query_filter({"outline": True, "within": "Infobox"})
+    assert filt["outline"] is True and filt["within"] == "Infobox"
