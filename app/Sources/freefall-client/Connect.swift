@@ -77,7 +77,7 @@ enum Connect {
         }
         s.events.liveState = { l in log("live \(l.on ? "on" : "off") \(l.provider ?? "")\(l.fps.map { " fps=\($0)" } ?? "")\(l.error.map { " error=\($0)" } ?? "")") }
         s.events.liveTranscript = { t in if t.final == true { log("\(t.role): \"\(t.text)\"") } }
-        s.events.axQuery = { _, n, ms in log(String(format: "ax.query -> %d elements in %.0f ms", n, ms)) }
+        s.events.axQuery = { n, ms in log(String(format: "ax.query -> %d elements in %.0f ms", n, ms)) }
         s.events.disconnected = { why in log("disconnected: \(why)"); exit(why.contains("1000") ? 0 : 3) }
         s.events.label = { l in log("label \(l.label)\(l.detail.map { " (\($0))" } ?? "")") }
         s.events.say = { log("say \"\($0)\"") }

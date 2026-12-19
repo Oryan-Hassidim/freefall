@@ -113,11 +113,30 @@ origin), `states` (exactly one of `enabled`/`disabled`, plus `visible`,
 `decrement`, `show_menu`; advertisement only — acting still goes through
 `computer.commands` and the safety gate).
 
+Matches also carry the safety context the element table carries, so a
+text-only click is classified by the gate exactly like a table click:
+`dialog` (title and text of the sheet/dialog/alert the element sits in,
+≤200 chars — clicking "OK" under "Delete report? This cannot be undone."
+asks first), `ancestor` (nearest named ancestor, only when the element
+has no name), and the secondary names `label`/`placeholder`/`help` when
+they differ from `name`. `text_contains` does not search `dialog` or
+`ancestor`: every button in a dialog would match.
+
 `fallback_recommended` is true when the native answer is missing or
 unreliable: any `error`, no accessibility permission, a deadline hit with
 no matches, or a tree with no elements at all (canvas-only app). It is
 false on success, including an empty `matches` from a targeted filter and
 mere truncation — the right response then is a narrower query, not pixels.
+Standard window chrome (title bar, system menu, Minimize/Maximize/Restore/
+Close caption buttons) does not count as client content for this decision:
+a canvas-only window whose tree holds only chrome recommends fallback even
+though the chrome controls are returned as matches, and an explicit text
+query that finds its chrome control (e.g. `text_contains: "close"`) is a
+success with `fallback_recommended: false`. (Found in real-Windows
+verification, where the four title-bar buttons otherwise defeated the
+fallback; caption buttons exposed as direct window children with no
+title-bar container are recognized beside their Minimize/Maximize/Restore
+siblings, while a lone client-area Close button stays content.)
 
 Brain-synthesized results (no wire round-trip): capability absent →
 `error: "unsupported"`; brain-side wait expiry → `error: "ax_timeout"`.
@@ -152,11 +171,26 @@ to the brain:
   element-table traversal, deadlines and secure-field exclusion; role/text/
   visibility/interactive predicates prune subtrees before children are read.
   Runs off the main thread with the query deadline.
-- **Windows (`clients/windows`, Rust):** `IUIAutomation` walk with property
-  conditions where they help (control type, offscreen) plus the existing
-  bounded-walk caps (node/depth/sibling limits, deadline).
-- **Linux (`clients/linux`, Rust):** AT-SPI traversal with the same shared
-  predicate logic in `clients/core`.
+- **Windows/Linux (`clients/`, Rust):** filtering runs in the shared
+  client core (`clients/core/src/query.rs`) over the backend's bounded
+  materialized tree (UI Automation `BuildCache` on Windows, AT-SPI on
+  Linux) and only matches cross the wire. The session passes the query's
+  depth cap, deadline and value need into the backend walk
+  (`TreeOptions`): on Windows the conversion walk stops descending at the
+  deadline (partial tree, reported `truncated`, or `ax_timeout` with no
+  matches), reads one level past `max_depth` so the depth cut is reported,
+  does not mutate the live element store the act path uses, and skips
+  cross-process `ValuePattern` reads the filter cannot use — the default
+  untargeted pre-query and role filters excluding value-bearing fields
+  return matches without `value`, while text search, explicit field-role
+  filters and `only_interactive: false` read values (plain text fields
+  only, never password fields). The lazy-tree retry is skipped once the
+  deadline is nearly spent. It is still not property-condition pruning
+  inside the OS walk: `BuildCache` materializes the whole subtree in one
+  synchronous provider call that cannot be interrupted or depth-limited,
+  so a slow provider can overrun the deadline before conversion starts.
+  Linux currently forwards to its existing bounded AT-SPI walk, so its
+  matches keep values on every query.
 - **Unsupported platform/client:** no `ax.query.filtered` capability; the
   brain synthesizes `unsupported` and falls back. No partial emulation in
   Python.
@@ -209,8 +243,11 @@ as JSON without any image. It obeys the same target-bound restriction.
 
 Telemetry: each query logs a local JSONL `query_ui` event (turn, elapsed,
 match count, truncated, fallback, error, whether a screenshot was sent).
-Query text and element names are not logged. Replay tolerates the new
-event type like other timing events.
+Query text and element names are not logged: the event carries counts
+only, the logged turn context replaces the match lines with their count,
+and confirmed `query_ui` lines have their `text=` redacted. (The rest of
+the logged context follows the existing run-log rules, as on screenshot
+turns.) Replay tolerates the new event type like other timing events.
 
 ## Token-savings expectation (estimate)
 
@@ -255,3 +292,17 @@ measured per run instead of guessed.
 - Native macOS/Windows code cannot be compiled in the Linux development
   environment; it is reviewed statically and covered by shared-logic tests
   where the architecture allows, with CI as the compile gate.
+- Platform parity is partial: Rust matches report only
+  enabled/disabled/visible states and role-derived supported actions (no
+  focused/checked/expanded, no pattern-derived actions), Windows help
+  text and the Linux description both arrive as `label` (mirrored into
+  `help`), and some role mappings are coarse (Windows spinner → `slider`,
+  list/tree item → `row`, edit → `field`). Swift reads real AX states and
+  actions.
+- On Windows the deadline and depth cap bound the client-side conversion
+  walk, not the single synchronous `BuildCache` provider call, which still
+  materializes the whole subtree; UIA property-condition/`TreeWalker`
+  pushdown inside the provider walk is not done. Default untargeted Windows
+  matches omit field `value` (see Native filtering); a planner that needs
+  current values asks with `text_contains`, a field role, or
+  `query_ui all`.

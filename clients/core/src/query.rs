@@ -10,7 +10,7 @@
 
 use std::time::Instant;
 
-use crate::privacy::{AxNode, TargetBinding};
+use crate::privacy::{AxNode, TargetBinding, dialog_text};
 use crate::protocol::{AxQuery, AxQueryElement};
 
 /// Nodes visited before the walk is cut (`truncated`).
@@ -92,6 +92,55 @@ fn actions(role: &str) -> Vec<String> {
     out.iter().map(|s| s.to_string()).collect()
 }
 
+const VALUE_ROLES: [&str; 4] = ["field", "textarea", "searchfield", "combobox"];
+
+/// Whether a filtered query needs field values (e.g. Windows ValuePattern).
+/// Text search must read them (a field can match on its current value), as
+/// must an explicit role filter that can match a value-bearing field and an
+/// explicit `only_interactive=false` ("all") query. The default untargeted
+/// pre-query and role filters excluding value-bearing fields skip the
+/// cross-process value reads; their matches then carry no `value`.
+pub fn needs_values(q: &AxQuery) -> bool {
+    let roles_allow_field = q
+        .roles
+        .as_ref()
+        .is_none_or(|roles| roles.iter().any(|r| VALUE_ROLES.contains(&r.as_str())));
+    if !roles_allow_field {
+        return false;
+    }
+    q.text_contains.is_some() || q.roles.is_some() || q.only_interactive == Some(false)
+}
+
+fn id_is(n: &AxNode, ids: &[&str]) -> bool {
+    n.id.as_deref()
+        .is_some_and(|id| ids.iter().any(|want| id.eq_ignore_ascii_case(want)))
+}
+
+fn is_chrome_container(n: &AxNode) -> bool {
+    n.chrome || id_is(n, &["titlebar", "systemmenubar"])
+}
+
+/// Standard non-client window chrome. It stays matchable by explicit
+/// queries, but never counts as client content for the fallback decision.
+/// A caption Close button is chrome only under a chrome container or beside
+/// Minimize/Maximize/Restore caption siblings (some frameworks expose the
+/// caption buttons as direct window children with no title-bar container);
+/// a client-area Close button on its own is content.
+fn is_window_chrome(n: &AxNode, under_chrome: bool, caption_siblings: bool) -> bool {
+    under_chrome
+        || is_chrome_container(n)
+        || n.role == "window"
+        || (n.role == "button"
+            && (id_is(n, &["minimize", "maximize", "restore"]) || (caption_siblings && id_is(n, &["close"]))))
+}
+
+/// Whether any of `children` is a Minimize/Maximize/Restore caption button.
+fn has_caption_siblings(children: &[AxNode]) -> bool {
+    children
+        .iter()
+        .any(|c| c.role == "button" && id_is(c, &["minimize", "maximize", "restore"]))
+}
+
 /// Run a filtered query over `roots` (the bound target's tree, rects in
 /// frame pixels). `deadline` bounds the walk; on expiry partial matches
 /// return with `truncated`, or `ax_timeout` when there are none.
@@ -104,26 +153,29 @@ pub fn run_query(
 ) -> QueryOutcome {
     let only_visible = q.only_visible.unwrap_or(true);
     let only_interactive = q.only_interactive.unwrap_or(true);
-    let max_depth = q.max_depth.unwrap_or(12) as usize;
+    let max_depth = (q.max_depth.unwrap_or(12) as usize).min(32);
     let max_results = (q.max_results.unwrap_or(40) as usize).clamp(1, 150);
     let needle = q.text_contains.as_deref().map(|t| t.to_lowercase());
     let mut matches: Vec<AxQueryElement> = Vec::new();
     let mut truncated = false;
     let mut timed_out = false;
-    // Nodes that passed visibility/interactive before role/text filtering:
-    // zero means the tree has nothing to act on (canvas-only), so vision
-    // should take over. A targeted filter matching nothing in a rich tree
-    // is not a fallback case.
+    // Nodes that passed visibility/interactive before role/text filtering,
+    // excluding standard window chrome: zero means the tree has no client
+    // content to act on (canvas-only), so vision should take over. A targeted
+    // filter matching nothing in a rich tree is not a fallback case.
     let mut relevant = 0usize;
     let mut visited = 0usize;
-    let mut stack: Vec<(&AxNode, usize)> = roots.iter().rev().map(|n| (n, 0)).collect();
-    while let Some((n, depth)) = stack.pop() {
+    // Each node with its nearest named ancestor and the dialog text it sits
+    // in, as in the element table: the safety gate reads both.
+    type Item<'a> = (&'a AxNode, usize, Option<String>, Option<String>, bool, bool);
+    let mut stack: Vec<Item> = roots.iter().rev().map(|n| (n, 0, None, None, false, false)).collect();
+    while let Some((n, depth, ancestor, dialog, under_chrome, caption_siblings)) = stack.pop() {
         visited += 1;
         if visited > MAX_VISITED {
             truncated = true;
             break;
         }
-        if visited % 128 == 0 && Instant::now() >= deadline {
+        if visited % 64 == 0 && Instant::now() >= deadline {
             truncated = true;
             timed_out = true;
             break;
@@ -135,14 +187,18 @@ pub fn run_query(
         let visible =
             n.rect[2] > 0 && n.rect[3] > 0 && cx >= 0 && cy >= 0 && cx < frame[0] as i64 && cy < frame[1] as i64;
         let interactive = INTERACTIVE.contains(&n.role.as_str());
+        let name = [&n.title, &n.label, &n.placeholder, &n.id]
+            .into_iter()
+            .flatten()
+            .find(|s| !s.trim().is_empty())
+            .cloned();
+        let next_under_chrome = under_chrome || is_chrome_container(n);
+        let chrome = is_window_chrome(n, under_chrome, caption_siblings);
         if (!only_visible || visible) && (!only_interactive || interactive) {
-            relevant += 1;
+            if !chrome {
+                relevant += 1;
+            }
             let role_ok = q.roles.as_ref().is_none_or(|roles| roles.iter().any(|r| r == &n.role));
-            let name = [&n.title, &n.label, &n.placeholder, &n.id]
-                .into_iter()
-                .flatten()
-                .find(|s| !s.trim().is_empty())
-                .cloned();
             let text_ok = needle.as_ref().is_none_or(|needle| {
                 [&n.title, &n.label, &n.placeholder, &n.id, &n.value]
                     .into_iter()
@@ -158,11 +214,24 @@ pub fn run_query(
                 if visible {
                     states.push("visible".to_string());
                 }
+                let clipped = |v: &Option<String>| v.as_deref().map(clip).filter(|s| !s.is_empty());
                 matches.push(AxQueryElement {
                     id: matches.len() as u32 + 1,
                     role: n.role.clone(),
                     name: name.as_deref().map(clip).filter(|s| !s.is_empty()),
-                    value: n.value.as_deref().map(clip).filter(|s| !s.is_empty()),
+                    label: clipped(&n.label).filter(|v| Some(v) != name.as_ref()),
+                    placeholder: clipped(&n.placeholder).filter(|v| Some(v) != name.as_ref()),
+                    // Windows stores UIA help text in `label`; Linux stores
+                    // the AT-SPI description there. Either is the tooltip
+                    // the gate reads as help.
+                    help: clipped(&n.label).filter(|v| Some(v) != name.as_ref()),
+                    ancestor: if name.is_none() {
+                        ancestor.as_deref().map(clip).filter(|s| !s.is_empty())
+                    } else {
+                        None
+                    },
+                    dialog: dialog.as_deref().map(clip).filter(|s| !s.is_empty()),
+                    value: clipped(&n.value),
                     bounds: n.rect,
                     states,
                     supported_actions: actions(&n.role),
@@ -170,13 +239,45 @@ pub fn run_query(
             }
         }
         if depth < max_depth {
-            stack.extend(n.children.iter().rev().map(|c| (c, depth + 1)));
+            let own = n
+                .title
+                .as_deref()
+                .filter(|t| !t.trim().is_empty())
+                .or(n.label.as_deref());
+            let child_ancestor = if n.role == "window" {
+                None
+            } else {
+                own.map(clip).filter(|t| !t.is_empty()).or(ancestor)
+            };
+            let own_dialog = n.dialog.then(|| dialog_text(n, binding)).filter(|t| !t.is_empty());
+            let child_dialog = own_dialog.or(dialog);
+            let child_caption_siblings = has_caption_siblings(&n.children);
+            stack.extend(n.children.iter().rev().map(|c| {
+                (
+                    c,
+                    depth + 1,
+                    child_ancestor.clone(),
+                    child_dialog.clone(),
+                    next_under_chrome,
+                    child_caption_siblings,
+                )
+            }));
         } else if !n.children.is_empty() {
             truncated = true;
         }
     }
+    if !timed_out && Instant::now() >= deadline {
+        // The backend walk may have returned a partial tree at the deadline
+        // (or overrun it): the result is truncated even on a small tree.
+        truncated = true;
+        timed_out = true;
+    }
     let error = (timed_out && matches.is_empty()).then(|| "ax_timeout".to_string());
-    let fallback_recommended = error.is_some() || (matches.is_empty() && relevant == 0);
+    // Chrome stays matchable: an explicit text query that found its chrome
+    // control (e.g. text "close") is a success, not a fallback case. A
+    // chrome-only tree under any other query still recommends vision.
+    let explicit_hit = q.text_contains.is_some() && !matches.is_empty();
+    let fallback_recommended = error.is_some() || (relevant == 0 && !explicit_hit);
     QueryOutcome {
         matches,
         truncated,
@@ -297,5 +398,166 @@ mod tests {
         assert!(out.truncated);
         assert_eq!(out.error.as_deref(), Some("ax_timeout"));
         assert!(out.fallback_recommended);
+    }
+    #[test]
+    fn matches_carry_dialog_and_ancestor_for_the_gate() {
+        let mut dialog = node("group", "Delete report", [50, 50, 300, 200]);
+        dialog.dialog = true;
+        dialog.children = vec![
+            node("text", "This cannot be undone.", [60, 80, 200, 20]),
+            node("button", "OK", [60, 200, 80, 24]),
+        ];
+        let mut toolbar = node("group", "Message actions", [0, 300, 200, 40]);
+        toolbar.children = vec![node("button", "", [10, 310, 30, 20])];
+        let mut root = node("window", "App", [0, 0, 1280, 800]);
+        root.children = vec![dialog, toolbar];
+        let out = run(&[root], &query());
+        let ok = out.matches.iter().find(|m| m.name.as_deref() == Some("OK")).unwrap();
+        assert_eq!(ok.dialog.as_deref(), Some("Delete report This cannot be undone."));
+        let unnamed = out.matches.iter().find(|m| m.name.is_none()).unwrap();
+        assert_eq!(unnamed.ancestor.as_deref(), Some("Message actions"));
+    }
+    fn chrome_only_window() -> AxNode {
+        let chrome = |role: &str, title: &str, rect: [i64; 4]| {
+            let mut n = node(role, title, rect);
+            n.chrome = true;
+            n
+        };
+        let mut root = node("window", "Canvas", [0, 0, 640, 480]);
+        root.children = vec![
+            chrome("menuitem", "System", [8, 8, 24, 24]),
+            chrome("button", "Minimize", [540, 8, 30, 24]),
+            chrome("button", "Maximize", [572, 8, 30, 24]),
+            chrome("button", "Close", [604, 8, 30, 24]),
+        ];
+        root
+    }
+
+    #[test]
+    fn chrome_only_window_recommends_fallback() {
+        let root = chrome_only_window();
+        let out = run(std::slice::from_ref(&root), &query());
+        assert_eq!(out.matches.len(), 4);
+        assert!(out.fallback_recommended);
+        assert!(out.error.is_none());
+
+        let mut btn_q = query();
+        btn_q.roles = Some(vec!["button".into()]);
+        let out = run(&[root], &btn_q);
+        assert_eq!(out.matches.len(), 3);
+        assert!(out.fallback_recommended);
+    }
+
+    #[test]
+    fn explicit_query_still_finds_window_chrome() {
+        let root = chrome_only_window();
+        let mut q = query();
+        q.roles = Some(vec!["button".into()]);
+        q.text_contains = Some("close".into());
+        let out = run(&[root], &q);
+        assert_eq!(out.matches.len(), 1);
+        assert_eq!(out.matches[0].name.as_deref(), Some("Close"));
+        assert!(!out.fallback_recommended);
+    }
+
+    #[test]
+    fn chrome_plus_content_does_not_recommend_fallback() {
+        let mut root = chrome_only_window();
+        root.children.push(node("button", "Save", [20, 80, 80, 28]));
+        let out = run(std::slice::from_ref(&root), &query());
+        assert!(!out.fallback_recommended);
+
+        let mut miss = query();
+        miss.text_contains = Some("missing".into());
+        let out = run(&[root], &miss);
+        assert!(out.matches.is_empty() && !out.fallback_recommended);
+    }
+
+    #[test]
+    fn chrome_only_with_only_interactive_false_still_recommends_fallback() {
+        let root = chrome_only_window();
+        let mut q = query();
+        q.only_interactive = Some(false);
+        let out = run(&[root], &q);
+        assert!(out.fallback_recommended);
+    }
+
+    #[test]
+    fn needs_values_skips_when_unneeded() {
+        let default_q = query();
+        assert!(!needs_values(&default_q));
+
+        let mut buttons = query();
+        buttons.roles = Some(vec!["button".into()]);
+        assert!(!needs_values(&buttons));
+        buttons.text_contains = Some("save".into());
+        assert!(!needs_values(&buttons));
+
+        let mut field = query();
+        field.roles = Some(vec!["field".into()]);
+        assert!(needs_values(&field));
+
+        let mut text = query();
+        text.text_contains = Some("alice".into());
+        assert!(needs_values(&text));
+
+        let mut all = query();
+        all.only_interactive = Some(false);
+        assert!(needs_values(&all), "explicit all query reads values");
+
+        let mut mixed = query();
+        mixed.roles = Some(vec!["button".into(), "combobox".into()]);
+        assert!(needs_values(&mixed));
+    }
+
+    #[test]
+    fn expired_deadline_on_small_tree_returns_timeout() {
+        let empty = run_query(&[], APP, [1280, 800], &query(), Instant::now());
+        assert!(empty.truncated);
+        assert_eq!(empty.error.as_deref(), Some("ax_timeout"));
+        assert!(empty.fallback_recommended);
+
+        let one = node("group", "OnlyOne", [0, 0, 100, 100]);
+        let small = run_query(&[one], APP, [1280, 800], &query(), Instant::now());
+        assert!(small.truncated);
+        assert_eq!(small.error.as_deref(), Some("ax_timeout"));
+        assert!(small.fallback_recommended);
+    }
+
+    #[test]
+    fn caption_close_without_title_bar_container_is_still_chrome() {
+        // Some frameworks expose Minimize/Maximize/Close as direct window
+        // children with no title-bar container and no chrome flag.
+        let caption = |title: &str, id: &str, x: i64| {
+            let mut n = node("button", title, [x, 8, 30, 24]);
+            n.id = Some(id.into());
+            n
+        };
+        let mut root = node("window", "Canvas", [0, 0, 640, 480]);
+        root.children = vec![
+            caption("Minimize", "Minimize", 540),
+            caption("Maximize", "Maximize", 572),
+            caption("Close", "Close", 604),
+        ];
+        let out = run(std::slice::from_ref(&root), &query());
+        assert_eq!(out.matches.len(), 3);
+        assert!(out.fallback_recommended, "caption-only window is canvas-only");
+
+        let mut q = query();
+        q.text_contains = Some("close".into());
+        let out = run(&[root], &q);
+        assert_eq!(out.matches.len(), 1);
+        assert!(!out.fallback_recommended);
+    }
+
+    #[test]
+    fn client_area_close_button_alone_is_content() {
+        let mut close = node("button", "Close", [20, 80, 80, 28]);
+        close.id = Some("Close".into());
+        let mut root = node("window", "App", [0, 0, 640, 480]);
+        root.children = vec![close];
+        let out = run(&[root], &query());
+        assert_eq!(out.matches.len(), 1);
+        assert!(!out.fallback_recommended);
     }
 }

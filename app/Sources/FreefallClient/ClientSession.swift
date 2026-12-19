@@ -107,7 +107,7 @@ public struct SessionEvents {
     public var liveState: (LiveState) -> Void = { _ in }
     public var liveTranscript: (LiveTranscript) -> Void = { _ in }
     public var liveActivity: (LiveActivity) -> Void = { _ in }
-    public var axQuery: (AXQuery, Int, Double) -> Void = { _, _, _ in }  // (query, elements, ms)
+    public var axQuery: (Int, Double) -> Void = { _, _ in }  // (elements, ms); never the query itself, so query text cannot reach a log
     /// A point or ink line was shown on the overlay.
     public var guide: (GuideMark) -> Void = { _ in }
     public init() {}
@@ -666,7 +666,7 @@ public final class ClientSession {
                 guard let self else { return }
                 self.send(EventType.axResult, AXResult(queryID: q.query_id, app: name, elements: els, windows: wins,
                                                           frame: mapping.map { [$0.shotW, $0.shotH] }))
-                self.events.axQuery(q, els.count, Date().timeIntervalSince(t0) * 1000)
+                self.events.axQuery(els.count, Date().timeIntervalSince(t0) * 1000)
             }
         }
     }
@@ -695,7 +695,7 @@ public final class ClientSession {
                                                           truncated: outcome.truncated,
                                                           fallback_recommended: outcome.fallbackRecommended,
                                                           error: outcome.error))
-                self.events.axQuery(q, outcome.matches.count, elapsed)
+                self.events.axQuery(outcome.matches.count, elapsed)
             }
         }
     }

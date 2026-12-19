@@ -270,15 +270,31 @@ public struct AXQueryElement: Codable, Equatable, Sendable {
     public var id: Int
     public var role: String
     public var name: String?
+    public var label: String?
+    public var placeholder: String?
+    /// AX help text (tooltip), as on `AXElementInfo`.
+    public var help: String?
+    /// For an element with no name: its nearest named ancestor (not a window).
+    public var ancestor: String?
+    /// The title and text of the sheet, dialog or alert it sits in: the
+    /// safety gate reads it, as on `AXElementInfo`.
+    public var dialog: String?
     public var value: String?
     public var bounds: [Int]
     public var states: [String]
     public var supported_actions: [String]
-    public init(id: Int, role: String, name: String? = nil, value: String? = nil,
+    public init(id: Int, role: String, name: String? = nil, label: String? = nil,
+                placeholder: String? = nil, help: String? = nil, ancestor: String? = nil,
+                dialog: String? = nil, value: String? = nil,
                 bounds: [Int], states: [String], supported_actions: [String]) {
         self.id = id
         self.role = role
         self.name = name
+        self.label = label
+        self.placeholder = placeholder
+        self.help = help
+        self.ancestor = ancestor
+        self.dialog = dialog
         self.value = value
         self.bounds = bounds
         self.states = states

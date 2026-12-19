@@ -118,13 +118,17 @@ public enum AXFilteredQuery {
         AXUIElementSetMessagingTimeout(root.element, Float(max(0.05, min(0.25, deadline.timeIntervalSinceNow))))
         let windows = root.allWindows
         let transient = AXSearch.transientRoots(root, windows: windows)
-        // Open menus/popovers/sheets first, as in `AXSearch.collect`.
-        var stack: [(AXNode, Int, Bool)] = windows.map { ($0, 0, false) }
-        stack += transient.reversed().map { ($0.node, 0, true) }
+        // Open menus/popovers/sheets first, as in `AXSearch.collect`. Each
+        // node carries its nearest named ancestor and the dialog text it
+        // sits in, as in the element table: the safety gate reads both.
+        var stack: [(AXNode, Int, Bool, String, String)] = windows.map { ($0, 0, false, "", "") }
+        stack += transient.reversed().map {
+            ($0.node, 0, true, "", ElementContext.inheritedDialogText($0.node))
+        }
         var visited = 0
         var relevant = 0  // passed visible/interactive before role/text filters
         var timedOut = false
-        while let (n, depth, isRoot) = stack.popLast() {
+        while let (n, depth, isRoot, ancestor, dialog) = stack.popLast() {
             visited += 1
             if visited > maxVisited {
                 out.truncated = true
@@ -164,13 +168,22 @@ public enum AXFilteredQuery {
                             break
                         }
                         out.matches.append(match(id: out.matches.count + 1, node: n, role: canonical,
-                                                 name: name, value: value, bounds: bounds!, visible: visible))
+                                                 name: name, label: label, placeholder: placeholder,
+                                                 help: help, ancestor: ancestor, dialog: dialog,
+                                                 value: value, bounds: bounds!, visible: visible))
                     }
                 }
             }
             if depth < maxDepth {
                 if !AXNode.textRoles.contains(role) {
-                    stack.append(contentsOf: n.children.reversed().map { ($0, depth + 1, false) })
+                    let own = n.title.isEmpty ? n.label : n.title
+                    let childAncestor = ElementContext.ancestor(role: role, ownName: own, inherited: ancestor)
+                    let ownDialog = ElementContext.isDialog(role: role, subrole: subrole, title: own)
+                        ? AXSearch.dialogText(n, title: own) : ""
+                    let childDialog = ownDialog.isEmpty ? dialog : ownDialog
+                    stack.append(contentsOf: n.children.reversed().map {
+                        ($0, depth + 1, false, childAncestor, childDialog)
+                    })
                 }
             } else if !n.children.isEmpty {
                 out.truncated = true
@@ -195,8 +208,9 @@ public enum AXFilteredQuery {
         ]
     }
 
-    static func match(id: Int, node n: AXNode, role: String, name: String?, value: String,
-                      bounds: [Int], visible: Bool) -> AXQueryElement {
+    static func match(id: Int, node n: AXNode, role: String, name: String?, label: String,
+                      placeholder: String, help: String, ancestor: String, dialog: String,
+                      value: String, bounds: [Int], visible: Bool) -> AXQueryElement {
         var states = [n.enabled ? "enabled" : "disabled"]
         if visible { states.append("visible") }
         if (n.attr(kAXFocusedAttribute) as? Bool) == true { states.append("focused") }
@@ -219,7 +233,16 @@ public enum AXFilteredQuery {
         if axActions.contains(kAXShowMenuAction) { actions.append("show_menu") }
         let clippedName = name.map(clip).flatMap { $0.isEmpty ? nil : $0 }
         let clippedValue = clip(value)
+        func clipped(_ v: String) -> String? {
+            let c = clip(v)
+            return c.isEmpty ? nil : c
+        }
         return AXQueryElement(id: id, role: role, name: clippedName,
+                              label: clipped(label).flatMap { $0 == clippedName ? nil : $0 },
+                              placeholder: clipped(placeholder).flatMap { $0 == clippedName ? nil : $0 },
+                              help: clipped(help).flatMap { $0 == clippedName ? nil : $0 },
+                              ancestor: clippedName == nil ? clipped(ancestor) : nil,
+                              dialog: clipped(dialog),
                               value: clippedValue.isEmpty ? nil : clippedValue,
                               bounds: bounds, states: states, supported_actions: actions)
     }
