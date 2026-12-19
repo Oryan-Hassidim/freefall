@@ -1832,6 +1832,14 @@ class Brain:
                 for filt in filters:
                     try:
                         res = await self.query_ui(filt)
+                        if res is not None and res.get("error") == "ax_timeout":
+                            # One retry before vision: a timeout usually means
+                            # the query landed while the client was mid-capture
+                            # or the app was navigating (hands-on Wikipedia run:
+                            # turns 2-3 timed out during page load, then the
+                            # same query answered in ~90 ms). A screenshot turn
+                            # costs far more than one more query wait.
+                            res = await self.query_ui(filt)
                     except Exception as exc:  # a failed query falls back to vision
                         self._log("query_ui", turn=turn, error=type(exc).__name__, screenshot_sent=True)
                         res = {"elements": [], "error": type(exc).__name__, "fallback_recommended": True}

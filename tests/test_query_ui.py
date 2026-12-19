@@ -435,3 +435,23 @@ def test_rejected_line_feedback_on_text_only_turn_names_query_not_screenshot():
     assert "after the rejected line did not run" in ctx
     assert "fresh query results" in ctx
     assert "new screenshot" not in ctx
+
+
+def test_ax_timeout_retries_once_before_screenshot_fallback():
+    # Hands-on Wikipedia run: the pre-query timed out while the page was
+    # navigating and the turn fell back to a screenshot, twice. A timeout
+    # is transient (client mid-capture / app mid-navigation), so the brain
+    # retries the same filter once before paying for a screenshot turn.
+    calls = []
+
+    async def query_ui(filt):
+        calls.append(filt)
+        if len(calls) == 1:
+            return {"elements": [], "error": "ax_timeout", "fallback_recommended": True}
+        return result()
+
+    brain, provider = make_brain(['done "ok"\n'], query_ui)
+    out = asyncio.run(brain.run("find the article"))
+    assert out.status == "done"
+    assert len(calls) == 2
+    assert [c["images"] for c in provider.calls] == [0]
