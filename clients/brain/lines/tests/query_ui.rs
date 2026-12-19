@@ -77,6 +77,12 @@ fn query_ui_role_aliases_normalize_dedup_and_still_reject_unknown() {
     };
     assert_eq!(c.args["filter"], json!({"roles": ["field", "searchfield"]}));
 
+    // Word verification: flash-lite wrote togglebutton for the Bold toggle.
+    let Some(Parsed::Command(c)) = parse("query_ui roles=button,togglebutton,toggle_button") else {
+        panic!("expected a command");
+    };
+    assert_eq!(c.args["filter"], json!({"roles": ["button"]}));
+
     let Some(Parsed::Rejected(r)) = parse("query_ui roles=searchbox,widget") else {
         panic!("expected rejection");
     };

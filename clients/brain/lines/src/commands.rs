@@ -627,6 +627,8 @@ pub fn parse_line(
                 ("search_field", "searchfield"),
                 ("menu_item", "menuitem"),
                 ("list_item", "cell"),
+                ("togglebutton", "button"),
+                ("toggle_button", "button"),
             ];
             match key {
                 "roles" => {

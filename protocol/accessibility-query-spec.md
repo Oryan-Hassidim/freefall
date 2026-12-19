@@ -87,7 +87,8 @@ Normalized roles: `button`, `checkbox`, `radio`, `menuitem`, `menubutton`,
 `AXTextField` → `field`, …); Windows/Linux already emit normalized roles.
 Brain-facing tools accept the aliases `text_field`/`textbox`/`text_box`/
 `input` → `field`, `searchbox`/`search_field` → `searchfield`,
-`menu_item` → `menuitem`, and `list_item` → `cell`, canonicalized and
+`menu_item` → `menuitem`, `list_item` → `cell`, and
+`togglebutton`/`toggle_button` → `button`, canonicalized and
 deduplicated before the wire; unknown roles are still rejected.
 
 The depth and timeout defaults come from real Windows verification:
@@ -246,8 +247,8 @@ flow, when the session is target-bound and the client advertises
    query produced usable matches. (On Word the planner asked for ribbon
    tabs and Bold in one reply; a single pending filter silently dropped
    the first.) Role spellings the planner naturally writes — `searchbox`,
-   `search_field`, `textbox`, `text_box`, `input` — canonicalize to
-   `searchfield`/`field` in both line parsers instead of rejecting the
+   `search_field`, `textbox`, `text_box`, `input`, `togglebutton` —
+   canonicalize to `searchfield`/`field`/`button` in both line parsers instead of rejecting the
    line and burning the turn; the prompt lists the protocol roles.
    It can also emit `screenshot` when the task is inherently visual
    (canvas, images, games, custom-drawn UI), forcing a vision turn next.

@@ -368,6 +368,9 @@ def test_filter_role_aliases_from_planner_vocabulary():
     filt = normalize_query_filter({"roles": ["searchbox", "textbox", "input", "search_field", "field"]})
     assert filt["roles"] == ["searchfield", "field"]
     assert parse_line("query_ui roles=searchbox,textbox").args["filter"] == {"roles": ["searchfield", "field"]}
+    # Word verification: flash-lite wrote togglebutton for the Bold toggle.
+    assert parse_line("query_ui roles=button,togglebutton,toggle_button").args["filter"] == {"roles": ["button"]}
+    assert normalize_query_filter({"roles": ["togglebutton"]})["roles"] == ["button"]
 
 
 def test_multiple_query_ui_lines_queue_and_merge():

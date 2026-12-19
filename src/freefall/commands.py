@@ -494,6 +494,8 @@ def parse_line(
             "search_field",
             "menu_item",
             "list_item",
+            "togglebutton",
+            "toggle_button",
         }
         # Aliases the planner naturally writes (searchbox / textbox burned
         # whole turns on Edge before these), canonicalized like
@@ -507,6 +509,8 @@ def parse_line(
             "search_field": "searchfield",
             "menu_item": "menuitem",
             "list_item": "cell",
+            "togglebutton": "button",
+            "toggle_button": "button",
         }
         filt: dict[str, Any] = {}
         tail = rest

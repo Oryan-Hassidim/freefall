@@ -75,6 +75,8 @@ QUERY_ROLE_ALIASES = {
     "search_field": "searchfield",
     "menu_item": "menuitem",
     "list_item": "cell",
+    "togglebutton": "button",
+    "toggle_button": "button",
 }
 QUERY_STATES = {"enabled", "disabled", "focused", "selected", "checked", "expanded", "visible"}
 QUERY_ACTIONS = {"press", "focus", "set_value", "increment", "decrement", "show_menu"}
