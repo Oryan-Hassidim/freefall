@@ -92,6 +92,22 @@ fn actions(role: &str) -> Vec<String> {
     out.iter().map(|s| s.to_string()).collect()
 }
 
+const VALUE_ROLES: [&str; 4] = ["field", "textarea", "searchfield", "combobox"];
+
+/// Whether a filtered query needs field values (e.g. Windows ValuePattern).
+/// Skipped when `roles` exclude value-bearing fields, or on a default
+/// untargeted query with no `text_contains` and no explicit `roles`.
+pub fn needs_values(q: &AxQuery) -> bool {
+    let roles_allow_field = q
+        .roles
+        .as_ref()
+        .is_none_or(|roles| roles.iter().any(|r| VALUE_ROLES.contains(&r.as_str())));
+    if !roles_allow_field {
+        return false;
+    }
+    q.text_contains.is_some() || q.roles.is_some()
+}
+
 fn is_chrome_container(n: &AxNode) -> bool {
     n.chrome
         || n.id
@@ -140,7 +156,7 @@ pub fn run_query(
             truncated = true;
             break;
         }
-        if visited % 128 == 0 && Instant::now() >= deadline {
+        if visited % 64 == 0 && Instant::now() >= deadline {
             truncated = true;
             timed_out = true;
             break;
@@ -195,6 +211,10 @@ pub fn run_query(
         } else if !n.children.is_empty() {
             truncated = true;
         }
+    }
+    if !timed_out && Instant::now() >= deadline {
+        truncated = true;
+        timed_out = true;
     }
     let error = (timed_out && matches.is_empty()).then(|| "ax_timeout".to_string());
     let explicit_hit = q.text_contains.is_some() && !matches.is_empty();
@@ -340,7 +360,7 @@ mod tests {
     #[test]
     fn chrome_only_window_recommends_fallback() {
         let root = chrome_only_window();
-        let out = run(&[root.clone()], &query());
+        let out = run(std::slice::from_ref(&root), &query());
         assert_eq!(out.matches.len(), 4);
         assert!(out.fallback_recommended);
         assert!(out.error.is_none());
@@ -368,7 +388,7 @@ mod tests {
     fn chrome_plus_content_does_not_recommend_fallback() {
         let mut root = chrome_only_window();
         root.children.push(node("button", "Save", [20, 80, 80, 28]));
-        let out = run(&[root.clone()], &query());
+        let out = run(std::slice::from_ref(&root), &query());
         assert!(!out.fallback_recommended);
 
         let mut miss = query();
@@ -384,5 +404,43 @@ mod tests {
         q.only_interactive = Some(false);
         let out = run(&[root], &q);
         assert!(out.fallback_recommended);
+    }
+
+    #[test]
+    fn needs_values_skips_when_unneeded() {
+        let default_q = query();
+        assert!(!needs_values(&default_q));
+
+        let mut buttons = query();
+        buttons.roles = Some(vec!["button".into()]);
+        assert!(!needs_values(&buttons));
+        buttons.text_contains = Some("save".into());
+        assert!(!needs_values(&buttons));
+
+        let mut field = query();
+        field.roles = Some(vec!["field".into()]);
+        assert!(needs_values(&field));
+
+        let mut text = query();
+        text.text_contains = Some("alice".into());
+        assert!(needs_values(&text));
+
+        let mut mixed = query();
+        mixed.roles = Some(vec!["button".into(), "combobox".into()]);
+        assert!(needs_values(&mixed));
+    }
+
+    #[test]
+    fn expired_deadline_on_small_tree_returns_timeout() {
+        let empty = run_query(&[], APP, [1280, 800], &query(), Instant::now());
+        assert!(empty.truncated);
+        assert_eq!(empty.error.as_deref(), Some("ax_timeout"));
+        assert!(empty.fallback_recommended);
+
+        let one = node("group", "OnlyOne", [0, 0, 100, 100]);
+        let small = run_query(&[one], APP, [1280, 800], &query(), Instant::now());
+        assert!(small.truncated);
+        assert_eq!(small.error.as_deref(), Some("ax_timeout"));
+        assert!(small.fallback_recommended);
     }
 }

@@ -1,6 +1,8 @@
 //! The OS seams. Each client implements these for its platform; `fakes`
 //! implements them for tests on any OS.
 
+use std::time::Instant;
+
 use crate::plan::PlannedEvent;
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use crate::protocol::{AxElement, DisplayInfo, Mode};
@@ -40,11 +42,34 @@ pub enum AxAction {
     Insert(String),
 }
 
+/// Hints for bounded accessibility walks during filtered queries (`query_ui`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TreeOptions {
+    /// Read field values (e.g. Windows ValuePattern). False skips cross-process
+    /// value reads when the filtered query cannot need them.
+    pub read_values: bool,
+    /// Traversal depth cap (window roots are depth 0).
+    pub max_depth: usize,
+    /// Wall-clock deadline for the walk; on expiry the backend returns partial
+    /// nodes read so far instead of continuing.
+    pub deadline: Option<Instant>,
+}
+
 pub trait Accessibility {
     /// The bound target's accessibility tree, rects in pixels of the frame
     /// that shows `region` at `frame` size. Reads only that process.
     /// Windows: UI Automation. Linux: AT-SPI.
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String>;
+    /// Bounded read for filtered queries (`query_ui`). Default forwards to `tree`.
+    fn tree_with_options(
+        &mut self,
+        target: TargetBinding,
+        region: [f64; 4],
+        frame: [u32; 2],
+        _options: TreeOptions,
+    ) -> Result<Vec<AxNode>, String> {
+        self.tree(target, region, frame)
+    }
     /// Act on an element without the pointer (invoke, focus, set value).
     /// Returns the `observed.via` value: ax-press, ax-focus, ax-insert, ax-value.
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String>;

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::backend::{AxAction, Backends};
+use crate::backend::{AxAction, Backends, TreeOptions};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::owner;
@@ -236,17 +236,26 @@ impl<T: Transport> Client<T> {
         match (self.binding(), self.frames.back().map(|(_, m)| *m)) {
             (Some(target), Some(m)) => {
                 result.frame = Some(m.frame);
+                let opts = TreeOptions {
+                    read_values: crate::query::needs_values(q),
+                    max_depth: q.max_depth.unwrap_or(12).clamp(1, 32) as usize,
+                    deadline: Some(deadline),
+                };
                 let mut outcome = None;
                 for attempt in 0..2 {
                     if attempt > 0 {
                         // Lazy tree: give it a moment, still inside the deadline.
+                        const MIN_RETRY_LEFT: Duration = Duration::from_millis(20);
                         let left = deadline.saturating_duration_since(Instant::now());
-                        if left.is_zero() {
+                        if left < MIN_RETRY_LEFT {
                             break;
                         }
                         std::thread::sleep(left.min(Duration::from_millis(50)));
+                        if Instant::now() >= deadline {
+                            break;
+                        }
                     }
-                    match self.b.ax.tree(target, m.region, m.frame) {
+                    match self.b.ax.tree_with_options(target, m.region, m.frame, opts) {
                         Ok(tree) => {
                             let out = crate::query::run_query(&tree, target, m.frame, q, deadline);
                             let retry = out.matches.is_empty()
