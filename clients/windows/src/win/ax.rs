@@ -584,7 +584,9 @@ impl WinAx {
         let mut roots;
         let mut superset;
         let mut built_coverage;
+        let mut titles_before_build;
         loop {
+            titles_before_build = ax_hwnds.iter().map(|&h| (h, probe::title(h))).collect::<Vec<_>>();
             state = WalkState {
                 read_values: query_opts.read_values,
                 collect_pending_values: !save_live,
@@ -681,19 +683,22 @@ impl WinAx {
             if let Some((key, epoch, _initial_titles)) = cache_probe
                 && self.current_epoch() == epoch
                 && !uia::is_navigating_browser(&roots, &superset)
+                && !uia::is_browser_loading(&roots)
             {
                 let fresh_titles: Vec<(isize, String)> = ax_hwnds.iter().map(|&h| (h, probe::title(h))).collect();
-                let has_values = state.pending_values.is_empty();
-                self.tree_cache.insert(
-                    key,
-                    built_coverage,
-                    epoch,
-                    fresh_titles,
-                    superset,
-                    has_values,
-                    state.pending_values,
-                    Instant::now(),
-                );
+                if fresh_titles == titles_before_build {
+                    let has_values = state.pending_values.is_empty();
+                    self.tree_cache.insert(
+                        key,
+                        built_coverage,
+                        epoch,
+                        fresh_titles,
+                        superset,
+                        has_values,
+                        state.pending_values,
+                        Instant::now(),
+                    );
+                }
             }
             Ok(result)
         }

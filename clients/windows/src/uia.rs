@@ -175,10 +175,11 @@ pub struct AriaStates {
     pub selected: Option<bool>,
     pub expanded: Option<bool>,
     pub level: Option<u8>,
+    pub busy: Option<bool>,
 }
 
 /// Parse semicolon-delimited UIA `AriaProperties` (`key=value`, `\;` escaped)
-/// for `checked`, `selected`, `expanded` state fallbacks and `level` on headings.
+/// for `checked`, `selected`, `expanded`, `busy` state fallbacks and `level` on headings.
 pub fn parse_aria_properties(props: &str) -> AriaStates {
     let mut out = AriaStates::default();
     if props.trim().is_empty() {
@@ -197,6 +198,7 @@ pub fn parse_aria_properties(props: &str) -> AriaStates {
             "selected" => out.selected = Some(truthy),
             "expanded" => out.expanded = Some(truthy),
             "level" => out.level = val.parse::<u8>().ok().filter(|&n| n >= 1),
+            "busy" => out.busy = Some(truthy),
             _ => {}
         }
     };
@@ -432,6 +434,35 @@ pub fn is_navigating_browser(roots: &[UiaElement], read: &TreeRead) -> bool {
     let expects_document =
         roots.iter().any(|r| is_browser_window_class(&r.class_name)) || has_document(&read.nodes);
     expects_document && !has_populated_document(&read.nodes)
+}
+
+/// True when a browser window is still streaming/loading a page: either a
+/// `Document` exposes `busy=true` in `AriaProperties` (Chromium/Edge sets this
+/// while `is_loaded == false`), or browser chrome outside any `Document` shows
+/// an enabled `Stop` reload-cancel button. Used to avoid freezing a half-loaded
+/// DOM snapshot into the 30s tree cache while HTML is still arriving.
+pub fn is_browser_loading(roots: &[UiaElement]) -> bool {
+    fn walk(e: &UiaElement, in_browser: bool, in_doc: bool) -> bool {
+        if e.control_type == control::DOCUMENT {
+            if parse_aria_properties(&e.aria_properties).busy == Some(true) {
+                return true;
+            }
+            return e.children.iter().any(|c| walk(c, in_browser, true));
+        }
+        if in_browser && !in_doc && e.control_type == control::BUTTON && e.is_enabled {
+            let name = e.name.trim();
+            if name.eq_ignore_ascii_case("stop")
+                || name.eq_ignore_ascii_case("stop loading")
+                || name.eq_ignore_ascii_case("stop loading this page")
+            {
+                return true;
+            }
+        }
+        e.children.iter().any(|c| walk(c, in_browser, in_doc))
+    }
+    roots
+        .iter()
+        .any(|r| walk(r, is_browser_window_class(&r.class_name), false))
 }
 
 /// Whether `nodes` contains at least one non-chrome, non-secure client node
@@ -1777,6 +1808,7 @@ mod tests {
                 selected: Some(true),
                 expanded: Some(true),
                 level: None,
+                busy: None,
             }
         );
         assert_eq!(
@@ -1786,6 +1818,7 @@ mod tests {
                 selected: Some(false),
                 expanded: Some(false),
                 level: None,
+                busy: None,
             }
         );
         assert_eq!(
@@ -1795,6 +1828,7 @@ mod tests {
                 selected: Some(false),
                 expanded: Some(true),
                 level: None,
+                busy: None,
             }
         );
         assert_eq!(
@@ -1804,8 +1838,11 @@ mod tests {
                 selected: Some(true),
                 expanded: None,
                 level: None,
+                busy: None,
             }
         );
+        assert_eq!(parse_aria_properties("busy=true").busy, Some(true));
+        assert_eq!(parse_aria_properties("aria-busy=false").busy, Some(false));
 
         let me = TargetBinding {
             pid: 10,
@@ -2739,5 +2776,69 @@ mod tests {
         );
         // Browser offscreen text/link queries (`only_visible=false`, not outline/structure_only) require Full.
         assert_eq!(required_coverage(base, true), TreeCoverage::Full);
+    }
+
+    #[test]
+    fn browser_loading_detects_busy_document_and_chrome_stop_button() {
+        let mut settled_doc = UiaElement {
+            control_type: control::DOCUMENT,
+            name: "Albert Einstein - Wikipedia".into(),
+            aria_properties: "busy=false".into(),
+            ..Default::default()
+        };
+        settled_doc.children.push(UiaElement {
+            control_type: control::BUTTON,
+            name: "Stop".into(), // in-page media button must not count as browser loading
+            is_enabled: true,
+            ..Default::default()
+        });
+        let settled_win = UiaElement {
+            control_type: control::WINDOW,
+            class_name: "Chrome_WidgetWin_1".into(),
+            children: vec![
+                UiaElement {
+                    control_type: control::BUTTON,
+                    name: "Refresh".into(),
+                    is_enabled: true,
+                    ..Default::default()
+                },
+                settled_doc,
+            ],
+            ..Default::default()
+        };
+        assert!(!is_browser_loading(&[settled_win]));
+
+        let busy_win = UiaElement {
+            control_type: control::WINDOW,
+            class_name: "Chrome_WidgetWin_1".into(),
+            children: vec![UiaElement {
+                control_type: control::DOCUMENT,
+                name: "Albert Einstein - Wikipedia".into(),
+                aria_properties: "busy=true".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(is_browser_loading(&[busy_win]));
+
+        let stop_win = UiaElement {
+            control_type: control::WINDOW,
+            class_name: "Chrome_WidgetWin_1".into(),
+            children: vec![
+                UiaElement {
+                    control_type: control::BUTTON,
+                    name: "Stop".into(),
+                    is_enabled: true,
+                    ..Default::default()
+                },
+                UiaElement {
+                    control_type: control::DOCUMENT,
+                    name: "Albert Einstein - Wikipedia".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(is_browser_loading(&[stop_win]));
     }
 }
