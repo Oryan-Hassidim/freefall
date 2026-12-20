@@ -89,21 +89,26 @@ const _: () = {
 
 /// Bounds of one read, so a huge app cannot stall the session.
 const MAX_NODES: usize = 3000;
-const MAX_OUTLINE_NODES: usize = 8000;
 const MAX_SCAN_NODES: usize = 25_000;
 const MAX_DEPTH: usize = 40;
 
+type PendingValues = Vec<(Vec<usize>, IUIAutomationElement)>;
+
 struct WalkState {
-    opts: TreeOptions,
+    read_values: bool,
+    collect_pending_values: bool,
+    max_depth: usize,
     save_live: bool,
-    region: [f64; 4],
     kept: usize,
     scanned: usize,
     max_kept: usize,
     max_scanned: usize,
+    value_deadline: Option<Instant>,
     walk_deadline: Option<Instant>,
     truncated: bool,
     timed_out: bool,
+    path: Vec<usize>,
+    pending_values: PendingValues,
 }
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
@@ -150,8 +155,8 @@ pub struct WinAx {
     /// Live elements of the last read, indexed by `UiaElement::handle`.
     store: Vec<IUIAutomationElement>,
     last: Vec<UiaElement>,
-    /// Short-lived cache for filtered `query_ui` reads (`save_live == false`).
-    tree_cache: TreeCache,
+    /// Short-lived superset cache for filtered `query_ui` reads (`save_live == false`).
+    tree_cache: TreeCache<PendingValues>,
     /// Shared counter bumped by `WinInput` and `WinAx::act`.
     invalidation: InvalidationCounter,
     #[cfg(test)]
@@ -203,25 +208,35 @@ impl WinAx {
         self.tree_cache.clear();
     }
 
-    /// One cached element (or promoted children for unnamed outline wrappers)
-    /// to the pure struct; its value read only when allowed.
+    fn read_value(e: &IUIAutomationElement) -> Option<String> {
+        // SAFETY: ValuePattern read on a non-password element of the bound target.
+        unsafe {
+            let p = e
+                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                .ok()?;
+            let v = p.CurrentValue().ok()?;
+            Some(uia::clip_value(&v.to_string()))
+        }
+    }
+
+    /// One cached element to the pure struct; its value read only when allowed
+    /// (or deferred for lazy fill on cached superset trees).
     fn read_node(
         &mut self,
         e: &IUIAutomationElement,
         under_password: bool,
-        under_dialog: bool,
         depth: usize,
         state: &mut WalkState,
-    ) -> Result<Vec<UiaElement>, String> {
+    ) -> Result<Option<UiaElement>, String> {
         state.scanned += 1;
         if state.scanned > state.max_scanned || state.kept >= state.max_kept {
             state.truncated = true;
-            return Ok(Vec::new());
+            return Ok(None);
         }
         if depth > 0 && state.scanned % 64 == 0 && state.walk_deadline.is_some_and(|d| Instant::now() >= d) {
             state.truncated = true;
             state.timed_out = true;
-            return Ok(Vec::new());
+            return Ok(None);
         }
         // SAFETY: cached reads on an element from this thread's UIA client.
         unsafe {
@@ -237,27 +252,15 @@ impl WinAx {
             let is_dialog = cached_bool(e, property::IS_DIALOG);
             let is_modal = cached_bool(e, property::WINDOW_IS_MODAL);
             let aria_role = cached_string(e, property::ARIA_ROLE);
-            let is_dlg_hint = is_dialog || is_modal;
-            if !state.save_live {
-                if state.opts.outline {
-                    if uia::outline_skip_node(control_type, &aria_role, "", is_dlg_hint, under_dialog) {
-                        return Ok(Vec::new());
-                    }
-                } else if state.opts.only_visible
-                    && uia::visible_query_skip_offscreen(control_type, rect, state.region, is_dlg_hint, under_dialog)
-                {
-                    return Ok(Vec::new());
-                }
-            }
             let automation_id = e.CachedAutomationId().map(|s| s.to_string()).unwrap_or_default();
-            if !state.save_live
-                && state.opts.outline
-                && uia::outline_skip_node(control_type, &aria_role, &automation_id, is_dlg_hint, under_dialog)
-            {
-                return Ok(Vec::new());
-            }
             let mut out = UiaElement {
-                handle: 0,
+                handle: if state.save_live {
+                    let h = self.store.len();
+                    self.store.push(e.clone());
+                    h
+                } else {
+                    0
+                },
                 control_type,
                 name: e.CachedName().map(|s| s.to_string()).unwrap_or_default(),
                 automation_id,
@@ -278,46 +281,21 @@ impl WinAx {
                 rect,
                 ..Default::default()
             };
-            let collapse_wrapper =
-                !state.save_live && state.opts.outline && uia::is_unnamed_outline_wrapper(&out, under_dialog);
-            if !collapse_wrapper {
-                out.handle = if state.save_live {
-                    let h = self.store.len();
-                    self.store.push(e.clone());
-                    h
-                } else {
-                    0
-                };
-                state.kept += 1;
+            state.kept += 1;
+            if uia::reads_value(control_type, is_password, under_password) {
+                if state.read_values && state.value_deadline.is_none_or(|d| Instant::now() < d) {
+                    out.value = Self::read_value(e);
+                } else if state.collect_pending_values {
+                    state.pending_values.push((state.path.clone(), e.clone()));
+                }
             }
-            if state.opts.read_values
-                && !collapse_wrapper
-                && state.opts.deadline.is_none_or(|d| Instant::now() < d)
-                && uia::reads_value(control_type, is_password, under_password)
-                && let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                && let Ok(v) = p.CurrentValue()
-            {
-                out.value = Some(uia::clip_value(&v.to_string()));
-            }
-            let skip_children = !state.save_live
-                && state.opts.outline
-                && uia::outline_skip_children(control_type, &out.aria_role, is_dlg_hint, under_dialog);
-            if !is_password
-                && !skip_children
-                && let Ok(children) = e.GetCachedChildren()
-            {
-                let effective_max_depth = if !state.save_live && state.opts.outline {
-                    MAX_DEPTH
-                } else {
-                    state.opts.max_depth
-                };
+            if !is_password && let Ok(children) = e.GetCachedChildren() {
                 let n = children.Length().unwrap_or(0);
-                if n > 0 && depth >= effective_max_depth {
-                    if !state.save_live && (state.opts.outline || effective_max_depth == MAX_DEPTH) {
+                if n > 0 && depth >= state.max_depth {
+                    if !state.save_live && state.max_depth == MAX_DEPTH {
                         state.truncated = true;
                     }
                 } else if n > 0 {
-                    let child_under_dialog = under_dialog || uia::is_dialog(&out);
                     for i in 0..n {
                         if state.kept >= state.max_kept || state.scanned >= state.max_scanned {
                             state.truncated = true;
@@ -329,19 +307,18 @@ impl WinAx {
                             break;
                         }
                         if let Ok(c) = children.GetElement(i) {
-                            let child_nodes = self.read_node(
-                                &c,
-                                under_password || is_password,
-                                child_under_dialog,
-                                depth + 1,
-                                state,
-                            )?;
-                            out.children.extend(child_nodes);
+                            let child_idx = out.children.len();
+                            state.path.push(child_idx);
+                            let child = self.read_node(&c, under_password || is_password, depth + 1, state)?;
+                            state.path.pop();
+                            if let Some(child_node) = child {
+                                out.children.push(child_node);
+                            }
                         }
                     }
                 }
             }
-            Ok(if collapse_wrapper { out.children } else { vec![out] })
+            Ok(Some(out))
         }
     }
 
@@ -353,7 +330,7 @@ impl WinAx {
         opts: TreeOptions,
         save_live: bool,
     ) -> Result<TreeRead, String> {
-        let opts = TreeOptions {
+        let query_opts = TreeOptions {
             // A filtered query reads one level past its depth cap so the
             // core sees the cut children and reports `truncated`; the
             // element-table read keeps its exact cap.
@@ -386,31 +363,51 @@ impl WinAx {
             let now = Instant::now();
             let epoch = self.current_epoch();
             let window_titles: Vec<(isize, String)> = ax_hwnds.iter().map(|&h| (h, probe::title(h))).collect();
-            let key = TreeCacheKey::new(target, region, frame, opts, MAX_DEPTH);
-            if let Some(hit) = self.tree_cache.get(&key, epoch, &window_titles, now) {
-                return Ok(hit);
+            let key = TreeCacheKey::new(target, region, frame);
+            if let Some(hit) = self.tree_cache.get_mut(&key, epoch, &window_titles, now) {
+                if query_opts.read_values && !hit.has_values {
+                    let pending = std::mem::take(&mut hit.pending_values);
+                    let mut remaining = Vec::new();
+                    let mut iter = pending.into_iter().enumerate();
+                    while let Some((idx, (path, elem))) = iter.next() {
+                        if idx > 0 && query_opts.deadline.is_some_and(|d| Instant::now() >= d) {
+                            remaining.push((path, elem));
+                            remaining.extend(iter.map(|(_, item)| item));
+                            break;
+                        }
+                        if let Some(val) = Self::read_value(&elem)
+                            && let Some(node) = uia::node_at_path_mut(&mut hit.read.nodes, &path)
+                            && !node.secure
+                        {
+                            node.value = Some(val);
+                        }
+                    }
+                    hit.has_values = remaining.is_empty();
+                    hit.pending_values = remaining;
+                }
+                return Ok(uia::project_cached_tree(&hit.read, frame, query_opts, MAX_DEPTH));
             }
             Some((key, epoch, window_titles))
         } else {
             None
         };
-        let max_kept = if save_live || !opts.outline {
-            MAX_NODES
-        } else {
-            MAX_OUTLINE_NODES
-        };
+        let max_kept = if save_live { MAX_NODES } else { MAX_SCAN_NODES };
         let max_scanned = if save_live { MAX_NODES } else { MAX_SCAN_NODES };
         let mut state = WalkState {
-            opts,
+            read_values: query_opts.read_values,
+            collect_pending_values: !save_live,
+            max_depth: if save_live { query_opts.max_depth } else { MAX_DEPTH },
             save_live,
-            region,
             kept: 0,
             scanned: 0,
             max_kept,
             max_scanned,
-            walk_deadline: opts.deadline,
+            value_deadline: query_opts.deadline,
+            walk_deadline: query_opts.deadline,
             truncated: false,
             timed_out: false,
+            path: Vec::new(),
+            pending_values: Vec::new(),
         };
         let mut roots = Vec::new();
         for hwnd in ax_hwnds {
@@ -418,7 +415,7 @@ impl WinAx {
                 state.truncated = true;
                 break;
             }
-            if state.opts.deadline.is_some_and(|d| Instant::now() >= d) {
+            if query_opts.deadline.is_some_and(|d| Instant::now() >= d) {
                 state.truncated = true;
                 state.timed_out = true;
                 break;
@@ -439,31 +436,45 @@ impl WinAx {
                 Err(_) => continue, // closed between the list and the read
             };
             let after_build = Instant::now();
-            if state.opts.deadline.is_some_and(|md| after_build >= md) {
+            if query_opts.deadline.is_some_and(|md| after_build >= md) {
                 state.timed_out = true;
             }
-            state.walk_deadline = uia::walk_deadline_after_build(state.opts.deadline, after_build);
-            for mut e in self.read_node(&root, false, false, 0, &mut state)? {
+            state.walk_deadline = uia::walk_deadline_after_build(query_opts.deadline, after_build);
+            state.path.clear();
+            state.path.push(roots.len());
+            if let Some(mut e) = self.read_node(&root, false, 0, &mut state)? {
                 map_rects(&mut e, region, frame);
                 roots.push(e);
             }
         }
         let start = probe::memo_start_time();
         let nodes = roots.iter().map(|e| uia::to_ax(e, &start)).collect();
-        let result = TreeRead {
+        let superset = TreeRead {
             nodes,
             truncated: state.truncated,
             timed_out: state.timed_out,
         };
         if save_live {
             self.last = roots;
-        } else if let Some((key, epoch, window_titles)) = cache_probe
-            && self.current_epoch() == epoch
-        {
-            self.tree_cache
-                .insert(key, epoch, window_titles, result.clone(), Instant::now());
+            Ok(superset)
+        } else {
+            let result = uia::project_cached_tree(&superset, frame, query_opts, MAX_DEPTH);
+            if let Some((key, epoch, window_titles)) = cache_probe
+                && self.current_epoch() == epoch
+            {
+                let has_values = state.pending_values.is_empty();
+                self.tree_cache.insert(
+                    key,
+                    epoch,
+                    window_titles,
+                    superset,
+                    has_values,
+                    state.pending_values,
+                    Instant::now(),
+                );
+            }
+            Ok(result)
         }
-        Ok(result)
     }
 
     fn patterns(e: &IUIAutomationElement) -> Patterns {
@@ -708,24 +719,22 @@ mod tests {
             let mut ax = WinAx::new(true).unwrap();
             let root = unsafe { ax.uia.ElementFromHandleBuildCache(hwnd, &ax.cache) }.unwrap();
             let mut state = WalkState {
-                opts: TreeOptions {
-                    read_values: false,
-                    max_depth: MAX_DEPTH,
-                    deadline: None,
-                    outline: false,
-                    only_visible: false,
-                },
+                read_values: false,
+                collect_pending_values: false,
+                max_depth: MAX_DEPTH,
                 save_live: false,
-                region: [0.0, 0.0, 400.0, 300.0],
                 kept: 0,
                 scanned: 0,
                 max_kept: MAX_NODES,
                 max_scanned: MAX_NODES,
+                value_deadline: None,
                 walk_deadline: None,
                 truncated: false,
                 timed_out: false,
+                path: vec![0],
+                pending_values: Vec::new(),
             };
-            let elems = ax.read_node(&root, false, false, 0, &mut state).unwrap();
+            let elems = ax.read_node(&root, false, 0, &mut state).unwrap().into_iter().collect::<Vec<_>>();
             let start = probe::memo_start_time();
             let ax_nodes: Vec<AxNode> = elems.iter().map(|e| uia::to_ax(e, &start)).collect();
             let children = &ax_nodes[0].children;
@@ -840,6 +849,36 @@ mod tests {
                     None,
                 )
                 .unwrap();
+                let _edit = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("EDIT"),
+                    w!("einstein-1879"),
+                    WS_CHILD | WS_VISIBLE,
+                    10,
+                    50,
+                    160,
+                    24,
+                    Some(hwnd),
+                    Some(HMENU(2 as *mut _)),
+                    None,
+                    None,
+                )
+                .unwrap();
+                let _offscreen_btn = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("BUTTON"),
+                    w!("Below Fold"),
+                    WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                    10,
+                    900,
+                    120,
+                    28,
+                    Some(hwnd),
+                    Some(HMENU(3 as *mut _)),
+                    None,
+                    None,
+                )
+                .unwrap();
 
                 tx.send(hwnd.0 as isize).unwrap();
 
@@ -868,67 +907,110 @@ mod tests {
             let invalidation = InvalidationCounter::new();
             let mut ax = WinAx::with_invalidation(true, invalidation.clone()).unwrap();
 
-            let opts = TreeOptions {
+            // 1) Outline query builds the superset tree once.
+            let outline_opts = TreeOptions {
                 read_values: false,
-                max_depth: 12,
+                max_depth: 24,
                 deadline: Some(Instant::now() + Duration::from_secs(4)),
-                outline: false,
-                only_visible: true,
+                outline: true,
+                only_visible: false,
             };
-            let first = ax.tree_with_options(target, region, frame, opts).unwrap();
+            let first = ax.tree_with_options(target, region, frame, outline_opts).unwrap();
             assert_eq!(ax.build_cache_calls, 1);
             assert_eq!(first.nodes[0].title.as_deref(), Some("Cache Test v1"));
 
-            // Repeated query_ui within ~2s with a new deadline reuses cached tree.
-            let second = ax
-                .tree_with_options(
-                    target,
-                    region,
-                    frame,
-                    TreeOptions {
-                        deadline: Some(Instant::now() + Duration::from_secs(3)),
-                        ..opts
-                    },
-                )
-                .unwrap();
-            assert_eq!(ax.build_cache_calls, 1, "cache hit must skip BuildCache");
-            assert_eq!(first, second);
-
-            // Different options-relevant flag misses and caches under its own key.
-            let outline_opts = TreeOptions {
-                outline: true,
-                only_visible: false,
-                ..opts
+            // 2) Visible-only filtered query hits the same cached superset tree.
+            let visible_opts = TreeOptions {
+                read_values: false,
+                max_depth: 12,
+                deadline: Some(Instant::now() + Duration::from_secs(3)),
+                outline: false,
+                only_visible: true,
             };
-            let _ = ax.tree_with_options(target, region, frame, outline_opts).unwrap();
-            assert_eq!(ax.build_cache_calls, 2);
-            let _ = ax.tree_with_options(target, region, frame, opts).unwrap();
-            assert_eq!(ax.build_cache_calls, 2, "both option keys stay warm in the turn");
+            let visible = ax.tree_with_options(target, region, frame, visible_opts).unwrap();
+            assert_eq!(ax.build_cache_calls, 1, "visible query must hit superset cache");
+            assert!(
+                visible.nodes[0]
+                    .children
+                    .iter()
+                    .any(|n| n.title.as_deref() == Some("Save"))
+            );
+            assert!(
+                visible.nodes[0]
+                    .children
+                    .iter()
+                    .all(|n| n.title.as_deref() != Some("Below Fold")),
+                "only_visible projection drops strictly offscreen button"
+            );
+            assert!(
+                visible.nodes[0]
+                    .children
+                    .iter()
+                    .find(|n| n.role == "field")
+                    .is_some_and(|n| n.value.is_none()),
+                "read_values=false omits field values"
+            );
+
+            // 3) Full query with read_values=true + only_visible=false + different max_depth
+            //    ALSO hits the superset cache (lazily filling EDIT value without BuildCache).
+            let values_opts = TreeOptions {
+                read_values: true,
+                max_depth: 24,
+                deadline: Some(Instant::now() + Duration::from_secs(3)),
+                outline: false,
+                only_visible: false,
+            };
+            let with_values = ax.tree_with_options(target, region, frame, values_opts).unwrap();
+            assert_eq!(
+                ax.build_cache_calls, 1,
+                "read_values + only_visible=false + max_depth change must hit superset cache"
+            );
+            assert!(
+                with_values.nodes[0]
+                    .children
+                    .iter()
+                    .any(|n| n.title.as_deref() == Some("Below Fold")),
+                "only_visible=false keeps offscreen button from cached superset"
+            );
+            assert_eq!(
+                with_values.nodes[0]
+                    .children
+                    .iter()
+                    .find(|n| n.role == "field")
+                    .and_then(|n| n.value.as_deref()),
+                Some("einstein-1879"),
+                "lazy ValuePattern fill must populate cached EDIT field"
+            );
+
+            // 4) Subsequent read_values=false query still hits and strips cached values.
+            let visible_again = ax.tree_with_options(target, region, frame, visible_opts).unwrap();
+            assert_eq!(ax.build_cache_calls, 1);
+            assert_eq!(visible, visible_again);
 
             // Window title change invalidates the cache.
             // SAFETY: valid test window handle.
             unsafe {
                 SetWindowTextW(hwnd, w!("Cache Test v2")).unwrap();
             }
-            let after_title = ax.tree_with_options(target, region, frame, opts).unwrap();
-            assert_eq!(ax.build_cache_calls, 3, "title change must invalidate cache");
+            let after_title = ax.tree_with_options(target, region, frame, visible_opts).unwrap();
+            assert_eq!(ax.build_cache_calls, 2, "title change must invalidate cache");
             assert_eq!(after_title.nodes[0].title.as_deref(), Some("Cache Test v2"));
 
             // Shared input counter bump invalidates the cache.
             invalidation.bump();
-            let _ = ax.tree_with_options(target, region, frame, opts).unwrap();
-            assert_eq!(ax.build_cache_calls, 4, "input invalidation must rebuild");
+            let _ = ax.tree_with_options(target, region, frame, visible_opts).unwrap();
+            assert_eq!(ax.build_cache_calls, 3, "input invalidation must rebuild");
 
             // save_live (`tree`) always builds fresh and populates store/last,
             // and subsequent cached queries do not disturb save_live store.
             let live_tree = ax.tree(target, region, frame).unwrap();
-            assert_eq!(ax.build_cache_calls, 5);
+            assert_eq!(ax.build_cache_calls, 4);
             let store_len = ax.store.len();
             let last_len = ax.last.len();
             assert!(store_len >= 2 && last_len >= 1);
 
-            let _ = ax.tree_with_options(target, region, frame, opts).unwrap();
-            assert_eq!(ax.build_cache_calls, 5, "query cache still hits after tree()");
+            let _ = ax.tree_with_options(target, region, frame, visible_opts).unwrap();
+            assert_eq!(ax.build_cache_calls, 4, "query cache still hits after tree()");
             assert_eq!(ax.store.len(), store_len, "save_live store must stay intact");
             assert_eq!(ax.last.len(), last_len, "save_live last must stay intact");
 
@@ -941,8 +1023,8 @@ mod tests {
             let via = ax.act(target, save_el, &AxAction::Press).unwrap();
             assert_eq!(via, "ax-press");
 
-            let _ = ax.tree_with_options(target, region, frame, opts).unwrap();
-            assert_eq!(ax.build_cache_calls, 6, "WinAx::act must invalidate query cache");
+            let _ = ax.tree_with_options(target, region, frame, visible_opts).unwrap();
+            assert_eq!(ax.build_cache_calls, 5, "WinAx::act must invalidate query cache");
         });
 
         // SAFETY: ask the test window thread to close cleanly even on panic.

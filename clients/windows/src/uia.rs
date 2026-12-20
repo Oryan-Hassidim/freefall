@@ -315,10 +315,10 @@ pub fn heading_title(name: &str, level: Option<u8>) -> Option<String> {
     }
 }
 
-/// Short-lived per-turn UIA tree cache TTL: repeated `query_ui` calls within
-/// one turn reuse the materialized tree instead of calling `BuildCache` again.
-pub const TREE_CACHE_TTL: Duration = Duration::from_secs(2);
-const MAX_TREE_CACHE_ENTRIES: usize = 4;
+/// Short-lived UIA tree cache TTL: repeated `query_ui` calls reuse the
+/// materialized superset tree instead of calling `BuildCache` again;
+/// input, UIA actions, user input, and window/title changes invalidate immediately.
+pub const TREE_CACHE_TTL: Duration = Duration::from_secs(30);
 
 /// Shared monotonic invalidation counter bumped by Windows input and UIA
 /// actions so `WinAx` drops any cached tree as soon as the app is acted on.
@@ -343,40 +343,21 @@ fn f64_key(v: f64) -> u64 {
     if v == 0.0 { 0.0f64.to_bits() } else { v.to_bits() }
 }
 
-/// Cache key for a filtered `WinAx` tree read: target, capture mapping, and
-/// only the `TreeOptions` flags that change what `read_node` materializes
-/// (never the per-call `deadline`).
+/// Cache key for a filtered `WinAx` superset tree read: target and capture
+/// coordinate mapping only (never per-query filter options or deadlines).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TreeCacheKey {
     pub target: TargetBinding,
     pub region_bits: [u64; 4],
     pub frame: [u32; 2],
-    pub read_values: bool,
-    pub max_depth: usize,
-    pub outline: bool,
-    pub only_visible: bool,
 }
 
 impl TreeCacheKey {
-    pub fn new(
-        target: TargetBinding,
-        region: [f64; 4],
-        frame: [u32; 2],
-        opts: TreeOptions,
-        max_depth_cap: usize,
-    ) -> Self {
+    pub fn new(target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Self {
         TreeCacheKey {
             target,
             region_bits: region.map(f64_key),
             frame,
-            read_values: opts.read_values,
-            max_depth: if opts.outline {
-                max_depth_cap
-            } else {
-                opts.max_depth.min(max_depth_cap)
-            },
-            outline: opts.outline,
-            only_visible: !opts.outline && opts.only_visible,
         }
     }
 }
@@ -402,86 +383,290 @@ pub fn is_cacheable(read: &TreeRead) -> bool {
     !read.timed_out && has_client_content(&read.nodes)
 }
 
-struct CachedTree {
-    key: TreeCacheKey,
-    read: TreeRead,
+/// Mutable lookup into a tree by child-index path (`[root_idx, child_idx, ...]`).
+pub fn node_at_path_mut<'a>(roots: &'a mut [AxNode], path: &[usize]) -> Option<&'a mut AxNode> {
+    let (&first, rest) = path.split_first()?;
+    let mut cur = roots.get_mut(first)?;
+    for &idx in rest {
+        cur = cur.children.get_mut(idx)?;
+    }
+    Some(cur)
+}
+
+fn is_blank(s: &Option<String>) -> bool {
+    s.as_deref().is_none_or(|v| v.trim().is_empty())
+}
+
+fn clone_node(n: &AxNode, value: Option<String>, children: Vec<AxNode>) -> AxNode {
+    AxNode {
+        role: n.role.clone(),
+        title: n.title.clone(),
+        label: n.label.clone(),
+        placeholder: n.placeholder.clone(),
+        id: n.id.clone(),
+        value,
+        enabled: n.enabled,
+        focused: n.focused,
+        selected: n.selected,
+        checked: n.checked,
+        expanded: n.expanded,
+        secure: n.secure,
+        owner: n.owner,
+        rect: n.rect,
+        dialog: n.dialog,
+        chrome: n.chrome,
+        children,
+    }
+}
+
+fn is_outline_atomic_control_role(role: &str) -> bool {
+    matches!(
+        role,
+        "button" | "checkbox" | "radio" | "tab" | "menuitem" | "slider" | "field" | "combobox"
+    )
+}
+
+fn is_offscreen_prunable_role(role: &str) -> bool {
+    matches!(
+        role,
+        "text"
+            | "image"
+            | "link"
+            | "button"
+            | "checkbox"
+            | "radio"
+            | "tab"
+            | "menuitem"
+            | "slider"
+            | "field"
+            | "combobox"
+    )
+}
+
+/// Project a cached superset `TreeRead` (materialized without outline pruning,
+/// with `only_visible = false` and full `max_depth_cap`) to satisfy one
+/// filtered query's `TreeOptions`.
+pub fn project_cached_tree(
+    superset: &TreeRead,
+    frame: [u32; 2],
+    opts: TreeOptions,
+    max_depth_cap: usize,
+) -> TreeRead {
+    fn project_outline(
+        n: &AxNode,
+        under_dialog: bool,
+        depth: usize,
+        max_depth: usize,
+        truncated: &mut bool,
+    ) -> Vec<AxNode> {
+        if n.chrome {
+            return Vec::new();
+        }
+        let is_dlg = n.dialog;
+        if !is_dlg && !under_dialog && n.children.is_empty() && matches!(n.role.as_str(), "text" | "image") {
+            return Vec::new();
+        }
+        let collapse_wrapper = !under_dialog
+            && !is_dlg
+            && !n.secure
+            && n.role == "group"
+            && is_blank(&n.title)
+            && is_blank(&n.label)
+            && is_blank(&n.placeholder);
+        let skip_children = !under_dialog && !is_dlg && is_outline_atomic_control_role(&n.role);
+        let children = if n.secure || skip_children {
+            Vec::new()
+        } else if !n.children.is_empty() && depth >= max_depth {
+            *truncated = true;
+            Vec::new()
+        } else {
+            let child_under_dialog = under_dialog || is_dlg;
+            let next_depth = if collapse_wrapper { depth } else { depth + 1 };
+            let mut out = Vec::new();
+            for c in &n.children {
+                out.extend(project_outline(c, child_under_dialog, next_depth, max_depth, truncated));
+            }
+            out
+        };
+        if collapse_wrapper {
+            children
+        } else {
+            vec![clone_node(n, None, children)]
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn project_filtered(
+        n: &AxNode,
+        under_dialog: bool,
+        depth: usize,
+        effective_max_depth: usize,
+        max_depth_cap: usize,
+        only_visible: bool,
+        read_values: bool,
+        frame_region: [f64; 4],
+        truncated: &mut bool,
+    ) -> Option<AxNode> {
+        let is_dlg = n.dialog;
+        if only_visible
+            && !is_dlg
+            && !under_dialog
+            && is_strictly_offscreen(n.rect, frame_region)
+            && (n.children.is_empty() || is_offscreen_prunable_role(&n.role))
+        {
+            return None;
+        }
+        let children = if n.secure {
+            Vec::new()
+        } else if !n.children.is_empty() && depth >= effective_max_depth {
+            if effective_max_depth == max_depth_cap {
+                *truncated = true;
+            }
+            Vec::new()
+        } else {
+            let child_under_dialog = under_dialog || is_dlg;
+            n.children
+                .iter()
+                .filter_map(|c| {
+                    project_filtered(
+                        c,
+                        child_under_dialog,
+                        depth + 1,
+                        effective_max_depth,
+                        max_depth_cap,
+                        only_visible,
+                        read_values,
+                        frame_region,
+                        truncated,
+                    )
+                })
+                .collect()
+        };
+        let value = if read_values && !n.secure {
+            n.value.clone()
+        } else {
+            None
+        };
+        Some(clone_node(n, value, children))
+    }
+
+    let mut truncated = superset.truncated;
+    let nodes = if opts.outline {
+        let mut out = Vec::new();
+        for root in &superset.nodes {
+            out.extend(project_outline(root, false, 0, max_depth_cap, &mut truncated));
+        }
+        out
+    } else {
+        let effective_max_depth = opts.max_depth.min(max_depth_cap);
+        let frame_region = [0.0, 0.0, frame[0] as f64, frame[1] as f64];
+        superset
+            .nodes
+            .iter()
+            .filter_map(|root| {
+                project_filtered(
+                    root,
+                    false,
+                    0,
+                    effective_max_depth,
+                    max_depth_cap,
+                    opts.only_visible,
+                    opts.read_values,
+                    frame_region,
+                    &mut truncated,
+                )
+            })
+            .collect()
+    };
+    TreeRead {
+        nodes,
+        truncated,
+        timed_out: superset.timed_out,
+    }
+}
+
+pub struct CachedTree<P = ()> {
+    pub key: TreeCacheKey,
+    pub read: TreeRead,
+    /// True once all value-bearing fields (`EDIT`/`COMBO_BOX`) have been read into `read.nodes`.
+    pub has_values: bool,
+    /// Backend-private deferred value handles for lazy `read_values` fill.
+    pub pending_values: P,
     stored_at: Instant,
 }
 
-/// Short-lived, epoch- and window-title-guarded cache of materialized `TreeRead`
-/// values for filtered `query_ui` reads (`save_live == false` only).
-pub struct TreeCache {
+/// Short-lived, epoch- and window-title-guarded cache of one materialized
+/// superset `TreeRead` per target for filtered `query_ui` reads (`save_live == false` only).
+pub struct TreeCache<P = ()> {
     ttl: Duration,
     epoch: (u64, u64),
     windows: Vec<(isize, String)>,
-    entries: Vec<CachedTree>,
+    entry: Option<CachedTree<P>>,
 }
 
-impl Default for TreeCache {
+impl<P> Default for TreeCache<P> {
     fn default() -> Self {
         Self::new(TREE_CACHE_TTL)
     }
 }
 
-impl TreeCache {
+impl<P> TreeCache<P> {
     pub fn new(ttl: Duration) -> Self {
         Self {
             ttl,
             epoch: (0, 0),
             windows: Vec::new(),
-            entries: Vec::new(),
+            entry: None,
         }
     }
 
     pub fn clear(&mut self) {
-        self.entries.clear();
+        self.entry = None;
     }
 
-    fn prune_expired(&mut self, now: Instant) {
-        let ttl = self.ttl;
-        self.entries
-            .retain(|e| now.checked_duration_since(e.stored_at).is_some_and(|age| age <= ttl));
-    }
-
-    pub fn get(
+    pub fn get_mut(
         &mut self,
         key: &TreeCacheKey,
         epoch: (u64, u64),
         windows: &[(isize, String)],
         now: Instant,
-    ) -> Option<TreeRead> {
+    ) -> Option<&mut CachedTree<P>> {
         if self.epoch != epoch || self.windows != windows {
-            self.entries.clear();
+            self.entry = None;
             return None;
         }
-        self.prune_expired(now);
-        self.entries.iter().find(|e| &e.key == key).map(|e| e.read.clone())
+        let expired = self
+            .entry
+            .as_ref()
+            .is_some_and(|e| now.checked_duration_since(e.stored_at).is_none_or(|age| age > self.ttl));
+        if expired {
+            self.entry = None;
+            return None;
+        }
+        self.entry.as_mut().filter(|e| &e.key == key)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn insert(
         &mut self,
         key: TreeCacheKey,
         epoch: (u64, u64),
         windows: Vec<(isize, String)>,
         read: TreeRead,
+        has_values: bool,
+        pending_values: P,
         now: Instant,
     ) {
         if !is_cacheable(&read) {
             return;
         }
-        if self.epoch != epoch || self.windows != windows {
-            self.entries.clear();
-            self.epoch = epoch;
-            self.windows = windows;
-        }
-        self.prune_expired(now);
-        self.entries.retain(|e| e.key != key);
-        if self.entries.len() >= MAX_TREE_CACHE_ENTRIES {
-            self.entries.remove(0);
-        }
-        self.entries.push(CachedTree {
+        self.epoch = epoch;
+        self.windows = windows;
+        self.entry = Some(CachedTree {
             key,
             read,
+            has_values,
+            pending_values,
             stored_at: now,
         });
     }
@@ -1746,7 +1931,12 @@ mod tests {
     }
 
     #[test]
-    fn tree_cache_reuses_within_ttl_and_invalidates_on_epoch_title_and_key() {
+    fn tree_cache_reuses_superset_within_30s_ttl_and_invalidates_on_epoch_title_and_key() {
+        use freefall_client_core::protocol::AxQuery;
+        use freefall_client_core::query::run_query;
+
+        assert_eq!(TREE_CACHE_TTL, Duration::from_secs(30));
+
         let target = TargetBinding {
             pid: 10,
             start_time: 99,
@@ -1759,101 +1949,69 @@ mod tests {
         let frame = [1280, 800];
         let t0 = Instant::now();
 
-        let opts = TreeOptions {
-            read_values: false,
-            max_depth: 25,
-            deadline: Some(t0 + Duration::from_secs(1)),
-            outline: false,
-            only_visible: true,
-        };
-        let opts_other_deadline = TreeOptions {
-            deadline: Some(t0 + Duration::from_secs(4)),
-            ..opts
-        };
-        let key = TreeCacheKey::new(target, region, frame, opts, 40);
-        assert_eq!(
-            key,
-            TreeCacheKey::new(target, region, frame, opts_other_deadline, 40),
-            "per-call deadline must not split cache keys"
-        );
-        // Key differs on target, region, frame, and every option-relevant flag.
-        assert_ne!(key, TreeCacheKey::new(other_target, region, frame, opts, 40));
-        assert_ne!(
-            key,
-            TreeCacheKey::new(target, [10.0, 0.0, 1280.0, 800.0], frame, opts, 40)
-        );
-        assert_ne!(key, TreeCacheKey::new(target, region, [640, 400], opts, 40));
-        assert_ne!(
-            key,
-            TreeCacheKey::new(
-                target,
-                region,
-                frame,
-                TreeOptions {
-                    read_values: true,
-                    ..opts
-                },
-                40
-            )
-        );
-        assert_ne!(
-            key,
-            TreeCacheKey::new(target, region, frame, TreeOptions { max_depth: 13, ..opts }, 40)
-        );
-        assert_ne!(
-            key,
-            TreeCacheKey::new(
-                target,
-                region,
-                frame,
-                TreeOptions {
-                    only_visible: false,
-                    ..opts
-                },
-                40
-            )
-        );
-        let outline_key_a = TreeCacheKey::new(
-            target,
-            region,
-            frame,
-            TreeOptions {
-                outline: true,
-                only_visible: true,
-                max_depth: 10,
-                ..opts
-            },
-            40,
-        );
-        let outline_key_b = TreeCacheKey::new(
-            target,
-            region,
-            frame,
-            TreeOptions {
-                outline: true,
-                only_visible: false,
-                max_depth: 25,
-                ..opts
-            },
-            40,
-        );
-        assert_eq!(
-            outline_key_a, outline_key_b,
-            "outline ignores only_visible and walks to max_depth_cap"
-        );
-        assert_ne!(key, outline_key_a);
+        let key = TreeCacheKey::new(target, region, frame);
+        assert_ne!(key, TreeCacheKey::new(other_target, region, frame));
+        assert_ne!(key, TreeCacheKey::new(target, [10.0, 0.0, 1280.0, 800.0], frame));
+        assert_ne!(key, TreeCacheKey::new(target, region, [640, 400]));
 
         let content_read = TreeRead {
             nodes: vec![AxNode {
                 role: "window".into(),
                 title: Some("App".into()),
                 owner: Some(target),
-                children: vec![AxNode {
-                    role: "button".into(),
-                    title: Some("Save".into()),
-                    owner: Some(target),
-                    ..Default::default()
-                }],
+                rect: [0, 0, 1280, 800],
+                children: vec![
+                    AxNode {
+                        role: "button".into(),
+                        title: Some("Close".into()),
+                        chrome: true,
+                        owner: Some(target),
+                        rect: [1240, 8, 32, 24],
+                        ..Default::default()
+                    },
+                    AxNode {
+                        role: "group".into(),
+                        owner: Some(target),
+                        rect: [0, 40, 1280, 760],
+                        children: vec![
+                            AxNode {
+                                role: "heading".into(),
+                                title: Some("[h1] Einstein".into()),
+                                label: Some("Einstein".into()),
+                                enabled: true,
+                                owner: Some(target),
+                                rect: [20, 60, 400, 32],
+                                ..Default::default()
+                            },
+                            AxNode {
+                                role: "text".into(),
+                                title: Some("Born 1879".into()),
+                                enabled: true,
+                                owner: Some(target),
+                                rect: [20, 100, 200, 20],
+                                ..Default::default()
+                            },
+                            AxNode {
+                                role: "field".into(),
+                                title: Some("Search".into()),
+                                value: Some("relativity".into()),
+                                enabled: true,
+                                owner: Some(target),
+                                rect: [20, 140, 200, 24],
+                                ..Default::default()
+                            },
+                            AxNode {
+                                role: "button".into(),
+                                title: Some("Below Fold".into()),
+                                enabled: true,
+                                owner: Some(target),
+                                rect: [20, 1500, 100, 28],
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                ],
                 ..Default::default()
             }],
             truncated: false,
@@ -1862,62 +2020,183 @@ mod tests {
         let wins_v1 = vec![(100isize, "App - Page 1".to_string())];
         let wins_v2 = vec![(100isize, "App - Page 2".to_string())];
 
-        let mut cache = TreeCache::default();
+        let mut cache: TreeCache<()> = TreeCache::default();
         let counter = InvalidationCounter::new();
         let ep0 = (counter.load(), 0);
 
-        cache.insert(key.clone(), ep0, wins_v1.clone(), content_read.clone(), t0);
-        // Hit within 2s TTL.
+        cache.insert(key.clone(), ep0, wins_v1.clone(), content_read.clone(), true, (), t0);
+        // Hit well past the old 2s TTL, within the 30s TTL.
         assert_eq!(
-            cache.get(&key, ep0, &wins_v1, t0 + Duration::from_millis(1500)),
+            cache
+                .get_mut(&key, ep0, &wins_v1, t0 + Duration::from_secs(25))
+                .map(|c| c.read.clone()),
             Some(content_read.clone())
         );
-        // Different option key can coexist in the same turn.
-        let outline_read = TreeRead {
-            truncated: true,
-            ..content_read.clone()
-        };
-        cache.insert(
-            outline_key_a.clone(),
-            ep0,
-            wins_v1.clone(),
-            outline_read.clone(),
-            t0 + Duration::from_millis(100),
+
+        // One cached superset tree serves outline, visible-only, all-visible + values,
+        // and depth-limited projections without rebuilding.
+        let superset = &cache
+            .get_mut(&key, ep0, &wins_v1, t0 + Duration::from_secs(26))
+            .unwrap()
+            .read;
+
+        // 1) Outline projection drops chrome + text leaf, collapses unnamed wrapper,
+        //    and strips values while preserving heading + counts.
+        let outline_proj = project_cached_tree(
+            superset,
+            frame,
+            TreeOptions {
+                read_values: false,
+                max_depth: 40,
+                deadline: None,
+                outline: true,
+                only_visible: false,
+            },
+            40,
         );
-        assert_eq!(
-            cache.get(&key, ep0, &wins_v1, t0 + Duration::from_millis(500)),
-            Some(content_read.clone())
+        let win_children = &outline_proj.nodes[0].children;
+        assert!(win_children.iter().all(|n| !n.chrome));
+        assert!(win_children.iter().all(|n| n.role != "text"));
+        assert!(
+            win_children.iter().any(|n| n.role == "heading" && n.title.as_deref() == Some("[h1] Einstein")),
+            "unnamed wrapper should be collapsed in outline projection: {win_children:?}"
         );
-        assert_eq!(
-            cache.get(&outline_key_a, ep0, &wins_v1, t0 + Duration::from_millis(500)),
-            Some(outline_read.clone())
+        assert!(
+            win_children
+                .iter()
+                .find(|n| n.role == "field")
+                .is_some_and(|n| n.value.is_none()),
+            "outline projection must not leak field values"
         );
-        // Miss once TTL (> 2s) expires.
+        let outline_out = run_query(
+            &outline_proj.nodes,
+            target,
+            frame,
+            &AxQuery {
+                query_id: "o".into(),
+                app: None,
+                app_name: None,
+                roles: None,
+                text_contains: None,
+                text_contains_any: None,
+                outline: Some(true),
+                within: None,
+                only_visible: Some(false),
+                only_interactive: Some(false),
+                max_depth: Some(12),
+                max_results: Some(40),
+                timeout_ms: Some(400),
+            },
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert!(outline_out.matches.iter().any(|m| m.role == "heading"));
+
+        // 2) only_visible=true, read_values=false drops offscreen leaf and strips values.
+        let visible_proj = project_cached_tree(
+            superset,
+            frame,
+            TreeOptions {
+                read_values: false,
+                max_depth: 13,
+                deadline: None,
+                outline: false,
+                only_visible: true,
+            },
+            40,
+        );
+        let group_children = &visible_proj.nodes[0].children[1].children;
+        assert!(group_children.iter().all(|n| n.title.as_deref() != Some("Below Fold")));
+        assert!(
+            group_children
+                .iter()
+                .find(|n| n.role == "field")
+                .is_some_and(|n| n.value.is_none())
+        );
+
+        // 3) only_visible=false, read_values=true keeps offscreen nodes and field values.
+        let full_proj = project_cached_tree(
+            superset,
+            frame,
+            TreeOptions {
+                read_values: true,
+                max_depth: 13,
+                deadline: None,
+                outline: false,
+                only_visible: false,
+            },
+            40,
+        );
+        let full_children = &full_proj.nodes[0].children[1].children;
+        assert!(full_children.iter().any(|n| n.title.as_deref() == Some("Below Fold")));
         assert_eq!(
-            cache.get(&key, ep0, &wins_v1, t0 + TREE_CACHE_TTL + Duration::from_millis(1)),
-            None
+            full_children.iter().find(|n| n.role == "field").and_then(|n| n.value.as_deref()),
+            Some("relativity")
+        );
+
+        // 4) max_depth projection cuts deeper children while letting run_query report truncated.
+        let shallow_proj = project_cached_tree(
+            superset,
+            frame,
+            TreeOptions {
+                read_values: false,
+                max_depth: 2, // query max_depth=1 + 1
+                deadline: None,
+                outline: false,
+                only_visible: false,
+            },
+            40,
+        );
+        assert!(!shallow_proj.nodes[0].children[1].children.is_empty());
+        let shallow_out = run_query(
+            &shallow_proj.nodes,
+            target,
+            frame,
+            &AxQuery {
+                query_id: "d".into(),
+                app: None,
+                app_name: None,
+                roles: None,
+                text_contains: None,
+                text_contains_any: None,
+                outline: None,
+                within: None,
+                only_visible: Some(false),
+                only_interactive: Some(false),
+                max_depth: Some(1),
+                max_results: Some(40),
+                timeout_ms: Some(400),
+            },
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert!(shallow_out.truncated);
+
+        // Miss once TTL (> 30s) expires.
+        assert!(
+            cache
+                .get_mut(&key, ep0, &wins_v1, t0 + TREE_CACHE_TTL + Duration::from_millis(1))
+                .is_none()
         );
 
         // Invalidate on window title change.
-        cache.insert(key.clone(), ep0, wins_v1.clone(), content_read.clone(), t0);
-        assert_eq!(cache.get(&key, ep0, &wins_v2, t0 + Duration::from_millis(50)), None);
-        assert_eq!(
-            cache.get(&key, ep0, &wins_v1, t0 + Duration::from_millis(60)),
-            None,
-            "mismatch clears stale entries"
+        cache.insert(key.clone(), ep0, wins_v1.clone(), content_read.clone(), true, (), t0);
+        assert!(cache.get_mut(&key, ep0, &wins_v2, t0 + Duration::from_millis(50)).is_none());
+        assert!(
+            cache.get_mut(&key, ep0, &wins_v1, t0 + Duration::from_millis(60)).is_none(),
+            "mismatch clears stale entry"
         );
 
         // Invalidate on input/action counter bump.
-        cache.insert(key.clone(), ep0, wins_v1.clone(), content_read.clone(), t0);
+        cache.insert(key.clone(), ep0, wins_v1.clone(), content_read.clone(), true, (), t0);
         counter.bump();
         let ep1 = (counter.load(), 0);
-        assert_eq!(cache.get(&key, ep1, &wins_v1, t0 + Duration::from_millis(50)), None);
+        assert!(cache.get_mut(&key, ep1, &wins_v1, t0 + Duration::from_millis(50)).is_none());
 
         // Invalidate on user input count change.
-        cache.insert(key.clone(), ep1, wins_v1.clone(), content_read.clone(), t0);
-        assert_eq!(
-            cache.get(&key, (ep1.0, 1), &wins_v1, t0 + Duration::from_millis(50)),
-            None
+        cache.insert(key.clone(), ep1, wins_v1.clone(), content_read.clone(), true, (), t0);
+        assert!(
+            cache
+                .get_mut(&key, (ep1.0, 1), &wins_v1, t0 + Duration::from_millis(50))
+                .is_none()
         );
 
         // Timed-out, empty, and chrome-only reads are never cached (preserves lazy retry).
@@ -1946,7 +2225,7 @@ mod tests {
             timed_out: false,
         };
         assert!(!is_cacheable(&chrome_only_read));
-        cache.insert(key.clone(), ep1, wins_v1.clone(), chrome_only_read, t0);
-        assert_eq!(cache.get(&key, ep1, &wins_v1, t0 + Duration::from_millis(50)), None);
+        cache.insert(key.clone(), ep1, wins_v1.clone(), chrome_only_read, true, (), t0);
+        assert!(cache.get_mut(&key, ep1, &wins_v1, t0 + Duration::from_millis(50)).is_none());
     }
 }
