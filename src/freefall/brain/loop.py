@@ -1984,9 +1984,15 @@ class Brain:
         if verb == "set":
             if why := await self._recipe_click(el, timing, frame, label):
                 return why, ""
-            select_all = "cmd+a" if resolve_platform(self.cfg.platform) == "macos" else "ctrl+a"
-            if why := await self._recipe_press_key(select_all, timing, frame, label):
-                return why, ""
+            # Background mode on Windows rejects modifier shortcuts, so
+            # only clear when there is a value, and clear with plain keys.
+            existing = el.get("value") or ""
+            if existing:
+                if why := await self._recipe_press_key("end", timing, frame, label):
+                    return why, ""
+                for _ in range(min(len(existing) + 5, 500)):
+                    if why := await self._recipe_press_key("backspace", timing, frame, label):
+                        return why, ""
             if step.text:
                 sub = Command("type", {"text": step.text}, f"type {quote(step.text)}")
                 return await self._recipe_dispatch(sub, timing, frame, label), ""
