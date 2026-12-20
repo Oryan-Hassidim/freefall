@@ -30,7 +30,7 @@ fn query_ui_filter_parses() {
 
 #[test]
 fn screenshot_and_bad_query_ui() {
-    let Some(Parsed::Command(c)) = parse("screenshot") else {
+    let Some(Parsed::Command(c)) = parse("screenshot \"layout is unclear\"") else {
         panic!("expected a command");
     };
     assert_eq!(c.verb, "screenshot");

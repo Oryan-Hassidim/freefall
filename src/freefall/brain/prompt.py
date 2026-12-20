@@ -226,7 +226,7 @@ query_ui outline   (the semantic skeleton of the whole page, including below the
 query_ui within="Infobox" text="Born"   (search only inside that named section)
 Roles: button checkbox radio menuitem menubutton popupbutton link disclosure tab field textarea searchfield combobox cell row slider incrementor colorwell text image window group document terminal heading navigation main banner contentinfo complementary region form table list search other. Aliases searchbox, textbox, input and togglebutton also work.
 You may write up to 3 query_ui lines in one reply; all of them run before the next turn and their results come back together, labelled by query. Do not stack redundant queries (outline plus text plus roles=heading in one reply) when one of them already covers the need; each extra walk costs time.
-screenshot                                  (next turn gets a screenshot; better for canvas, images, games, custom-drawn UI, layout, colour or visual state, and whenever the element list does not show what you need)
+screenshot "what is missing"               (next turn gets a screenshot; reason required: name the visual fact the tree does not show; better for canvas, images, games, custom-drawn UI, layout, colour or visual state, and whenever the element list does not show what you need)
 - Prefer query_ui over screenshot whenever you are looking for a control or text. A screenshot turn also lists the full element table, where press #N / type #N / focus #N work; on a query turn #N is only a list number, so click its @X,Y centre instead.
 - The default list is interactive elements only, so headings, labels and body text are usually missing. When the task is to read or report page content, query for it narrowly first: text="..." also searches non-interactive text (headings, labels, cells); text="a|b|c" searches several terms in one native walk, and up to 3 targeted queries can run in one reply. Do not use a bare query_ui all on a large page; reach for screenshot only when targeted queries cannot show it.
 Code mode (recipe): when several form steps are already clear, emit them as one recipe block instead of one line per turn. Each step resolves its selector fresh through query_ui, acts, and is verified against a before/after query diff; the whole result (per-step diff, captures, current state) comes back next turn with no screenshot. A failed step or assert stops the recipe there and reports the state, so write asserts for anything you must not assume, especially that a combobox popup closed after choosing:
@@ -251,7 +251,7 @@ def text_only_note(space: str = "pixels") -> str:
         else "Coordinates are frame pixels"
     )
     return f"""
-This turn has NO screenshot: the element list below is the filtered accessibility query result. {coords}; click the @X,Y centre of the element you need. If you cannot decide from the list, write query_ui with narrower roles/text, or screenshot for a visual turn.
+This turn has NO screenshot: the element list below is the filtered accessibility query result. {coords}; click the @X,Y centre of the element you need. If you cannot decide from the list, write query_ui with narrower roles/text, or screenshot "what is missing" for a visual turn.
 """
 
 
@@ -335,6 +335,12 @@ def system_prompt(
         el = (GUIDE_ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
         return prompt + el + seen + _language_hint(language)
     el = (ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
+    if text_only:
+        prompt = prompt.replace(
+            "You will get a fresh screenshot showing the result.",
+            "You will get a fresh accessibility query result showing the outcome; "
+            "no screenshot is sent unless you ask for one with a reason.",
+        )
     q = (QUERY_PROMPT + (text_only_note(space) if text_only else "")) if query_ui else ""
     return prompt + el + q + (POINT_PROMPT if pointer else "") + seen + _language_hint(language)
 
@@ -418,6 +424,11 @@ def build_context(
             "Mode: dry-run. Commands are recorded, not executed, so the screenshot keeps showing the "
             "original screen. Assume every confirmed command worked. Do NOT repeat confirmed commands: "
             'continue with the next steps of the task, and write done "summary" once all steps are emitted.'
+        )
+    if observation == "query":
+        lines.append(
+            "If the query matches above already answer the task, emit done now; "
+            "do not request a confirmation screenshot."
         )
     lines.append(f"Turn {turn} of {max_turns}. Reply with command lines only.")
     return "\n".join(lines)

@@ -112,7 +112,8 @@ def test_query_ui_and_screenshot_lines():
     assert cmd.args["filter"] == {"roles": ["button", "field"], "text_contains": "search now", "max_results": 10}
     cmd = parse_line("query_ui all")
     assert cmd.args["filter"] == {"only_interactive": False}
-    assert parse_line("screenshot").verb == "screenshot"
+    assert parse_line('screenshot "layout is unclear"').verb == "screenshot"
+    assert isinstance(parse_line("screenshot"), Rejected)
     assert isinstance(parse_line("screenshot now"), Rejected)
     assert isinstance(parse_line("query_ui bogus=1"), Rejected)
 
@@ -235,7 +236,7 @@ def test_planner_query_ui_line_narrows_next_turn_and_screenshot_line_forces_visi
         seen_filters.append(filt)
         return result()
 
-    script = ['query_ui roles=field text="search"\n', "screenshot\n", 'done "ok"\n']
+    script = ['query_ui roles=field text="search"\n', 'screenshot "need to see layout"\n', 'done "ok"\n']
     brain, provider = make_brain(script, query_ui)
     out = asyncio.run(brain.run("find the search field"))
     assert out.status == "done"
@@ -507,3 +508,20 @@ def test_outline_keeps_below_fold_headings():
 def test_prompt_says_finish_from_tree_without_screenshot():
     assert "do not request a screenshot to confirm" in QUERY_PROMPT
     assert "Do not stack redundant queries" in QUERY_PROMPT
+
+
+def test_text_only_prompt_no_fresh_screenshot_promise():
+    from freefall.brain.prompt import build_context, system_prompt
+    from freefall.types import Frame
+
+    p = system_prompt(query_ui=True, text_only=True)
+    assert "fresh screenshot showing the result" not in p
+    assert 'screenshot "what is missing"' in p
+    ctx = build_context(
+        task="t", frame=Frame(jpeg=b"", width=800, height=600, t=0.0), turn=2,
+        max_turns=6, held="none", confirmed=[], feedback=[],
+        observation="query",
+    )
+    lines = ctx.splitlines()
+    assert "emit done now" in lines[-2]
+    assert lines[-1].startswith("Turn 2 of 6")

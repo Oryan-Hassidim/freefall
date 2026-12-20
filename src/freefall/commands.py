@@ -448,12 +448,18 @@ def parse_line(
         return Command(verb, {"text": text}, raw, index)
 
     if verb == "screenshot":
-        if rest:
-            # "Screenshot shows the login dialog" is prose, not a command.
-            if verb_word[0].isupper():
-                return None
-            return bad("screenshot takes no arguments")
-        return Command("screenshot", {}, raw, index)
+        # A reason is required: naming the visual fact the tree does not
+        # show stops reflexive confirmation screenshots, while genuinely
+        # visual tasks pass on the first try.
+        if verb_word[0].isupper() and not rest.startswith(('"', "'")):
+            return None  # "Screenshot shows ..." is prose, not a command.
+        m = re.fullmatch(r'"([^"]{3,120})"|' + r"'([^']{3,120})'", rest)
+        if not m:
+            return bad(
+                'screenshot needs a short reason: screenshot "what visual fact '
+                'is missing from the element list"'
+            )
+        return Command("screenshot", {"reason": (m.group(1) or m.group(2)).strip()}, raw, index)
 
     if verb == "query_ui":
         # query_ui [roles=button,field] [text="search"] [all] [max=N]

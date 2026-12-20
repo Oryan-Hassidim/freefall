@@ -266,7 +266,7 @@ fn private_background_session_types_and_presses_through_ui_automation() {
     std::fs::write(
         &script,
         format!(
-            "screenshot\n---\ntype #{} \"hello from freefall\"\npress #{}\ndone \"typed and pressed\"\n",
+            "screenshot \"need element table\"\n---\ntype #{} \"hello from freefall\"\npress #{}\ndone \"typed and pressed\"\n",
             field.n.unwrap(),
             button.n.unwrap()
         ),

@@ -550,14 +550,28 @@ pub fn parse_line(
     }
 
     if verb == "screenshot" {
-        if !rest.is_empty() {
-            // "Screenshot shows the login dialog" is prose, not a command.
-            if first_upper(&verb_word) {
-                return None;
-            }
-            return bad("screenshot takes no arguments".into());
+        // A reason is required, mirroring the Python parser: naming the
+        // visual fact the tree does not show stops reflexive confirmation
+        // screenshots; genuinely visual tasks pass on the first try.
+        if first_upper(&verb_word) && !rest.starts_with(['"', '\'']) {
+            return None; // "Screenshot shows ..." is prose, not a command.
         }
-        return Some(Parsed::Command(Command::new("screenshot", Map::new(), raw, index)));
+        let reason = rest
+            .strip_prefix('"')
+            .and_then(|r| r.strip_suffix('"'))
+            .or_else(|| rest.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')));
+        match reason {
+            Some(r) if (3..=120).contains(&r.chars().count()) && !r.contains(['"', '\'']) => {
+                let mut args = Map::new();
+                args.insert("reason".into(), json!(r.trim()));
+                return Some(Parsed::Command(Command::new("screenshot", args, raw, index)));
+            }
+            _ => {
+                return bad("screenshot needs a short reason: screenshot \"what visual fact \
+                     is missing from the element list\""
+                    .into());
+            }
+        }
     }
 
     if verb == "query_ui" {

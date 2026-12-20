@@ -18,6 +18,9 @@ is relevant.
 `query_ui` inverts this. A deterministic, non-LLM filter runs natively in the
 client, at the OS accessibility boundary, and only the compact filtered
 result reaches the model. The screenshot becomes the fallback, not the
+  default. Requesting one requires a reason (`screenshot "what is missing"`)
+  naming the visual fact the tree does not show, so reflexive confirmation
+  screenshots cost a thought while genuinely visual tasks pass immediately.
 default.
 
 Two requirements drive the design:
