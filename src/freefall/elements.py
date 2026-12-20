@@ -88,6 +88,8 @@ QUERY_ROLE_ALIASES = {
     "list_item": "cell",
     "togglebutton": "button",
     "toggle_button": "button",
+    "listbox": "list",
+    "option": "row",
 }
 QUERY_STATES = {"enabled", "disabled", "focused", "selected", "checked", "expanded", "visible"}
 QUERY_ACTIONS = {"press", "focus", "set_value", "increment", "decrement", "show_menu"}
@@ -297,7 +299,7 @@ def query_lines(result: dict, space: str = "pixels") -> list[str]:
             line += " " + quote(el["name"][:PROMPT_VALUE_CHARS])
         if el.get("value") and el["value"] != el.get("name"):
             line += " = " + quote(el["value"][:PROMPT_VALUE_CHARS])
-        for state in ("disabled", "checked", "focused", "expanded"):
+        for state in ("disabled", "checked", "selected", "focused", "expanded"):
             if state in el.get("states", []):
                 line += f" ({state})"
         if not el.get("name") and el.get("ancestor"):

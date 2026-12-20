@@ -39,7 +39,7 @@ pub fn budgets(timeout_ms: Option<u32>) -> (Duration, Duration) {
     (Duration::from_millis(materialize_ms), Duration::from_millis(filter_ms))
 }
 
-const INTERACTIVE: [&str; 20] = [
+const INTERACTIVE: [&str; 21] = [
     "button",
     "checkbox",
     "radio",
@@ -60,6 +60,7 @@ const INTERACTIVE: [&str; 20] = [
     "colorwell",
     "document",
     "terminal",
+    "list",
 ];
 
 #[derive(Debug, Clone, PartialEq)]

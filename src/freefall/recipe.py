@@ -59,6 +59,7 @@ SELECTOR_HELPERS = {
     "searchfield": "searchfield",
     "searchbox": "searchfield",
     "combobox": "combobox",
+    "listbox": "list",
     "checkbox": "checkbox",
     "radio": "radio",
     "button": "button",
@@ -105,7 +106,7 @@ PROGRAM_WORDS = {
 # that would act on the wrong kind of control fails before step one.
 _VERB_ROLES = {
     "set": {"field", "textarea", "searchfield", "combobox"},
-    "select": {"combobox"},
+    "select": {"combobox", "list"},
     "check": {"checkbox"},
     "uncheck": {"checkbox"},
     "choose": {"radio"},

@@ -158,6 +158,7 @@ RECIPE_SNAPSHOT_FILTER = {
         "cell",
         "row",
         "slider",
+        "list",
     ],
     "max_results": 40,
 }
@@ -2254,7 +2255,7 @@ class Brain:
                 usable = [
                     (f, r)
                     for f, r in results
-                    if r.get("elements") and not r.get("error") and not r.get("fallback_recommended")
+                    if not r.get("error") and not r.get("fallback_recommended")
                 ]
                 text_only = bool(usable)
                 if results:
