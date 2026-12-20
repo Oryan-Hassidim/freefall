@@ -70,6 +70,26 @@ pub struct QueryOutcome {
     pub error: Option<String>,
 }
 
+fn node_states(n: &AxNode, visible: bool) -> Vec<String> {
+    let mut out = vec![if n.enabled { "enabled" } else { "disabled" }.to_string()];
+    if visible {
+        out.push("visible".to_string());
+    }
+    if n.focused {
+        out.push("focused".to_string());
+    }
+    if n.selected {
+        out.push("selected".to_string());
+    }
+    if n.checked {
+        out.push("checked".to_string());
+    }
+    if n.expanded {
+        out.push("expanded".to_string());
+    }
+    out
+}
+
 fn clip(s: &str) -> String {
     s.split_whitespace()
         .collect::<Vec<_>>()
@@ -323,10 +343,7 @@ fn run_outline(
                 dialog: dialog.clone(),
                 value: None,
                 bounds: n.rect,
-                states: vec![
-                    if n.enabled { "enabled" } else { "disabled" }.into(),
-                    if visible { "visible" } else { "hidden" }.into(),
-                ],
+                states: node_states(n, visible),
                 supported_actions: actions(&n.role),
                 depth: Some(depth),
                 summary: descendant_summary(n, binding),
@@ -486,10 +503,7 @@ pub fn run_query(
                     break;
                 }
                 ranks.push(rank);
-                let mut states = vec![if n.enabled { "enabled" } else { "disabled" }.to_string()];
-                if visible {
-                    states.push("visible".to_string());
-                }
+                let states = node_states(n, visible);
                 let clipped = |v: &Option<String>| v.as_deref().map(clip).filter(|s| !s.is_empty());
                 matches.push(AxQueryElement {
                     id: matches.len() as u32 + 1,
@@ -1023,5 +1037,85 @@ mod tests {
         assert_eq!(names, ["App", "Top Heading", "Below Fold"]);
         assert!(!out.truncated);
         assert!(out.error.is_none());
+    }
+
+    #[test]
+    fn reports_focused_selected_checked_and_expanded_states() {
+        let mut checked_box = node("checkbox", "Newsletter", [10, 10, 120, 24]);
+        checked_box.checked = true;
+        checked_box.focused = true;
+
+        let unchecked_box = node("checkbox", "Terms", [10, 40, 120, 24]);
+
+        let mut radio_pro = node("radio", "Pro", [10, 70, 80, 24]);
+        radio_pro.selected = true;
+
+        let mut combo_open = node("combobox", "Country", [10, 100, 160, 24]);
+        combo_open.expanded = true;
+
+        let combo_closed = node("combobox", "Language", [10, 130, 160, 24]);
+
+        let mut disabled_checked = node("checkbox", "Locked", [10, 160, 120, 24]);
+        disabled_checked.enabled = false;
+        disabled_checked.checked = true;
+
+        let mut offscreen_checked = node("checkbox", "Below", [10, 2000, 120, 24]);
+        offscreen_checked.checked = true;
+
+        let mut root = node("window", "Form", [0, 0, 1280, 800]);
+        root.children = vec![
+            checked_box,
+            unchecked_box,
+            radio_pro,
+            combo_open,
+            combo_closed,
+            disabled_checked,
+            offscreen_checked,
+        ];
+
+        let mut q = query();
+        q.only_visible = Some(false);
+        let out = run(&[root], &q);
+        let states_of = |name: &str| {
+            out.matches
+                .iter()
+                .find(|m| m.name.as_deref() == Some(name))
+                .unwrap()
+                .states
+                .clone()
+        };
+        assert_eq!(states_of("Newsletter"), ["enabled", "visible", "focused", "checked"]);
+        assert_eq!(states_of("Terms"), ["enabled", "visible"]);
+        assert_eq!(states_of("Pro"), ["enabled", "visible", "selected"]);
+        assert_eq!(states_of("Country"), ["enabled", "visible", "expanded"]);
+        assert_eq!(states_of("Language"), ["enabled", "visible"]);
+        assert_eq!(states_of("Locked"), ["disabled", "visible", "checked"]);
+        assert_eq!(states_of("Below"), ["enabled", "checked"]);
+    }
+
+    #[test]
+    fn outline_reports_node_states_without_non_protocol_hidden() {
+        let mut region = node("region", "Details", [10, 50, 300, 200]);
+        region.expanded = true;
+        region.focused = true;
+        let zero_rect = node("heading", "HiddenSize", [10, 10, 0, 0]);
+        let mut root = node("window", "App", [0, 0, 1280, 800]);
+        root.children = vec![region, zero_rect];
+
+        let mut q = query();
+        q.outline = Some(true);
+        let out = run(&[root], &q);
+        let details = out
+            .matches
+            .iter()
+            .find(|m| m.name.as_deref() == Some("Details"))
+            .unwrap();
+        assert_eq!(details.states, ["enabled", "visible", "focused", "expanded"]);
+        let hidden = out
+            .matches
+            .iter()
+            .find(|m| m.name.as_deref() == Some("HiddenSize"))
+            .unwrap();
+        assert_eq!(hidden.states, ["enabled"]);
     }
 }

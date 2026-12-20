@@ -19,23 +19,28 @@ use freefall_client_core::backend::{Accessibility, AxAction, TreeOptions, TreeRe
 use freefall_client_core::privacy::{AxNode, TargetBinding};
 use freefall_client_core::protocol::AxElement;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::System::Variant::VT_UNKNOWN;
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
-    IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern, IUIAutomationSelectionItemPattern,
-    IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Subtree, UIA_AutomationIdPropertyId,
-    UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_CustomControlTypeId,
-    UIA_DataGridControlTypeId, UIA_ExpandCollapsePatternId, UIA_GroupControlTypeId, UIA_HelpTextPropertyId,
+    CUIAutomation, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded, ExpandCollapseState_LeafNode,
+    ExpandCollapseState_PartiallyExpanded, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
+    IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
+    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
+    ToggleState_Indeterminate, ToggleState_Off, ToggleState_On, TreeScope_Subtree, UIA_AriaRolePropertyId,
+    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId,
+    UIA_CustomControlTypeId, UIA_DataGridControlTypeId, UIA_ExpandCollapseExpandCollapseStatePropertyId,
+    UIA_ExpandCollapsePatternId, UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_HelpTextPropertyId,
     UIA_InvokePatternId, UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId,
     UIA_LegacyIAccessiblePatternId, UIA_ListControlTypeId, UIA_NamePropertyId, UIA_PROPERTY_ID, UIA_PaneControlTypeId,
-    UIA_ProcessIdPropertyId, UIA_ProgressBarControlTypeId, UIA_ScrollBarControlTypeId, UIA_SelectionItemPatternId,
-    UIA_SeparatorControlTypeId, UIA_TableControlTypeId, UIA_ThumbControlTypeId, UIA_TitleBarControlTypeId,
-    UIA_TogglePatternId, UIA_ToolTipControlTypeId, UIA_TreeControlTypeId, UIA_ValuePatternId,
+    UIA_ProcessIdPropertyId, UIA_ProgressBarControlTypeId, UIA_ScrollBarControlTypeId,
+    UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_SeparatorControlTypeId,
+    UIA_TableControlTypeId, UIA_ThumbControlTypeId, UIA_TitleBarControlTypeId, UIA_TogglePatternId,
+    UIA_ToggleToggleStatePropertyId, UIA_ToolTipControlTypeId, UIA_TreeControlTypeId, UIA_ValuePatternId,
     UIA_WindowIsModalPropertyId,
 };
 use windows::core::BSTR;
 
 use super::probe;
-use crate::uia::{self, Patterns, UiaAct, UiaElement, control, property};
+use crate::uia::{self, Patterns, UiaAct, UiaElement, control, expand_collapse_state, property, toggle_state};
 use crate::winlist;
 
 // The pure module's ids are the SDK's: checked when this compiles for Windows.
@@ -44,13 +49,25 @@ const _: () = {
     assert!(UIA_ProcessIdPropertyId.0 == property::PROCESS_ID);
     assert!(UIA_ControlTypePropertyId.0 == property::CONTROL_TYPE);
     assert!(UIA_NamePropertyId.0 == property::NAME);
+    assert!(UIA_HasKeyboardFocusPropertyId.0 == property::HAS_KEYBOARD_FOCUS);
     assert!(UIA_IsEnabledPropertyId.0 == property::IS_ENABLED);
     assert!(UIA_AutomationIdPropertyId.0 == property::AUTOMATION_ID);
     assert!(UIA_HelpTextPropertyId.0 == property::HELP_TEXT);
     assert!(UIA_IsPasswordPropertyId.0 == property::IS_PASSWORD);
     assert!(UIA_ClassNamePropertyId.0 == property::CLASS_NAME);
+    assert!(UIA_ExpandCollapseExpandCollapseStatePropertyId.0 == property::EXPAND_COLLAPSE_STATE);
     assert!(UIA_WindowIsModalPropertyId.0 == property::WINDOW_IS_MODAL);
+    assert!(UIA_SelectionItemIsSelectedPropertyId.0 == property::SELECTION_ITEM_IS_SELECTED);
+    assert!(UIA_ToggleToggleStatePropertyId.0 == property::TOGGLE_STATE);
     assert!(UIA_IsDialogPropertyId.0 == property::IS_DIALOG);
+    assert!(UIA_AriaRolePropertyId.0 == property::ARIA_ROLE);
+    assert!(ToggleState_Off.0 == toggle_state::OFF);
+    assert!(ToggleState_On.0 == toggle_state::ON);
+    assert!(ToggleState_Indeterminate.0 == toggle_state::INDETERMINATE);
+    assert!(ExpandCollapseState_Collapsed.0 == expand_collapse_state::COLLAPSED);
+    assert!(ExpandCollapseState_Expanded.0 == expand_collapse_state::EXPANDED);
+    assert!(ExpandCollapseState_PartiallyExpanded.0 == expand_collapse_state::PARTIALLY_EXPANDED);
+    assert!(ExpandCollapseState_LeafNode.0 == expand_collapse_state::LEAF_NODE);
     assert!(UIA_TitleBarControlTypeId.0 == control::TITLE_BAR);
     assert!(UIA_ListControlTypeId.0 == control::LIST);
     assert!(UIA_ProgressBarControlTypeId.0 == control::PROGRESS_BAR);
@@ -89,8 +106,8 @@ fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |e| format!("uia: {what}: {e}")
 }
 
-/// A cached boolean property; false when it is not cached, not supported or
-/// not a boolean.
+/// A cached string property; empty when it is not cached, not supported or
+/// not a string.
 unsafe fn cached_string(e: &IUIAutomationElement, id: i32) -> String {
     // SAFETY: a cached read on an element from this thread's UIA client.
     unsafe { e.GetCachedPropertyValue(UIA_PROPERTY_ID(id)) }
@@ -100,12 +117,25 @@ unsafe fn cached_string(e: &IUIAutomationElement, id: i32) -> String {
         .unwrap_or_default()
 }
 
+/// A cached boolean property; false when it is not cached, not supported or
+/// not a boolean.
 unsafe fn cached_bool(e: &IUIAutomationElement, id: i32) -> bool {
     // SAFETY: a cached read on an element from this thread's UIA client.
-    unsafe { e.GetCachedPropertyValue(UIA_PROPERTY_ID(id)) }
+    unsafe { e.GetCachedPropertyValueEx(UIA_PROPERTY_ID(id), true) }
         .ok()
+        .filter(|v| !v.is_empty() && v.vt() != VT_UNKNOWN)
         .and_then(|v| bool::try_from(&v).ok())
         .unwrap_or(false)
+}
+
+/// A cached integer/enum property; None when not cached, not supported or not
+/// an integer.
+unsafe fn cached_i32(e: &IUIAutomationElement, id: i32) -> Option<i32> {
+    // SAFETY: a cached read on an element from this thread's UIA client.
+    unsafe { e.GetCachedPropertyValueEx(UIA_PROPERTY_ID(id), true) }
+        .ok()
+        .filter(|v| !v.is_empty() && v.vt() != VT_UNKNOWN)
+        .and_then(|v| i32::try_from(&v).ok())
 }
 
 pub struct WinAx {
@@ -206,6 +236,10 @@ impl WinAx {
                 automation_id,
                 help_text: e.CachedHelpText().map(|s| s.to_string()).unwrap_or_default(),
                 is_enabled: e.CachedIsEnabled().map(|b| b.as_bool()).unwrap_or(false),
+                has_keyboard_focus: e.CachedHasKeyboardFocus().map(|b| b.as_bool()).unwrap_or(false),
+                toggle_state: cached_i32(e, property::TOGGLE_STATE),
+                is_selected: cached_bool(e, property::SELECTION_ITEM_IS_SELECTED),
+                expand_collapse_state: cached_i32(e, property::EXPAND_COLLAPSE_STATE),
                 is_password,
                 process_id: e.CachedProcessId().unwrap_or(0) as u32,
                 class_name: e.CachedClassName().map(|s| s.to_string()).unwrap_or_default(),
@@ -491,5 +525,213 @@ impl Accessibility for WinAx {
         }
         .map_err(err("act"))?;
         Ok(act.via())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BM_SETCHECK, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, BS_PUSHBUTTON, CB_ADDSTRING, CBS_DROPDOWNLIST,
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HMENU, MSG, PostMessageW, PostQuitMessage,
+        RegisterClassW, SendMessageW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DESTROY, WNDCLASSW,
+        WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+    };
+    use windows::core::{PCWSTR, w};
+
+    use super::*;
+
+    const BST_CHECKED: usize = 1;
+
+    extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        match msg {
+            WM_DESTROY => {
+                // SAFETY: ends the test window thread's message loop.
+                unsafe { PostQuitMessage(0) };
+                LRESULT(0)
+            }
+            // SAFETY: standard default window procedure.
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    #[test]
+    fn cached_uia_reads_real_win32_control_states() {
+        let (tx, rx) = mpsc::channel::<isize>();
+        let ui_thread = std::thread::spawn(move || {
+            // SAFETY: creates a hidden (never shown) Win32 window for UIA testing.
+            unsafe {
+                let instance = GetModuleHandleW(None).unwrap();
+                let class = w!("FreefallUiaStatesTestWindow");
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(wndproc),
+                    hInstance: instance.into(),
+                    lpszClassName: class,
+                    ..Default::default()
+                };
+                let _ = RegisterClassW(&wc);
+                let hwnd = CreateWindowExW(
+                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    class,
+                    w!("States Test"),
+                    WS_POPUP | WS_VISIBLE,
+                    -20_000,
+                    -20_000,
+                    400,
+                    300,
+                    None,
+                    None,
+                    Some(instance.into()),
+                    None,
+                )
+                .unwrap();
+
+                let child = |cls: PCWSTR, title: PCWSTR, style: u32, id: isize, y: i32| {
+                    CreateWindowExW(
+                        WINDOW_EX_STYLE(0),
+                        cls,
+                        title,
+                        WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style),
+                        10,
+                        y,
+                        180,
+                        24,
+                        Some(hwnd),
+                        Some(HMENU(id as *mut _)),
+                        None,
+                        None,
+                    )
+                    .unwrap()
+                };
+
+                let cb_checked = child(w!("BUTTON"), w!("Newsletter"), BS_AUTOCHECKBOX as u32, 1, 10);
+                SendMessageW(cb_checked, BM_SETCHECK, Some(WPARAM(BST_CHECKED)), Some(LPARAM(0)));
+
+                let _cb_unchecked = child(w!("BUTTON"), w!("Terms"), BS_AUTOCHECKBOX as u32, 2, 40);
+
+                let radio_selected = child(w!("BUTTON"), w!("Pro"), BS_AUTORADIOBUTTON as u32, 3, 70);
+                SendMessageW(radio_selected, BM_SETCHECK, Some(WPARAM(BST_CHECKED)), Some(LPARAM(0)));
+
+                let _radio_unselected = child(w!("BUTTON"), w!("Free"), BS_AUTORADIOBUTTON as u32, 4, 100);
+
+                let combo = child(w!("COMBOBOX"), w!("Country"), CBS_DROPDOWNLIST as u32, 5, 130);
+                let item = w!("Israel");
+                SendMessageW(
+                    combo,
+                    CB_ADDSTRING,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(item.as_ptr() as isize)),
+                );
+
+                let _btn = child(w!("BUTTON"), w!("Save"), BS_PUSHBUTTON as u32, 6, 170);
+
+                tx.send(hwnd.0 as isize).unwrap();
+
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        });
+
+        let hwnd_raw = rx.recv().unwrap();
+        let hwnd = probe::hwnd(hwnd_raw);
+        let result = std::panic::catch_unwind(|| {
+            // SAFETY: initialize MTA COM for UIA on this test thread.
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            let mut ax = WinAx::new(true).unwrap();
+            let root = unsafe { ax.uia.ElementFromHandleBuildCache(hwnd, &ax.cache) }.unwrap();
+            let mut state = WalkState {
+                opts: TreeOptions {
+                    read_values: false,
+                    max_depth: MAX_DEPTH,
+                    deadline: None,
+                    outline: false,
+                    only_visible: false,
+                },
+                save_live: false,
+                region: [0.0, 0.0, 400.0, 300.0],
+                kept: 0,
+                scanned: 0,
+                max_kept: MAX_NODES,
+                max_scanned: MAX_NODES,
+                walk_deadline: None,
+                truncated: false,
+                timed_out: false,
+            };
+            let elems = ax.read_node(&root, false, false, 0, &mut state).unwrap();
+            let start = probe::memo_start_time();
+            let ax_nodes: Vec<AxNode> = elems.iter().map(|e| uia::to_ax(e, &start)).collect();
+            let children = &ax_nodes[0].children;
+            let find = |title: &str| {
+                children
+                    .iter()
+                    .find(|n| n.title.as_deref() == Some(title))
+                    .unwrap_or_else(|| panic!("missing {title:?} in {children:#?}"))
+            };
+
+            let nl = find("Newsletter");
+            assert_eq!(nl.role, "checkbox");
+            assert!(nl.checked, "checked Win32 checkbox: {nl:?}");
+            assert!(!nl.selected && !nl.expanded);
+
+            let terms = find("Terms");
+            assert_eq!(terms.role, "checkbox");
+            assert!(!terms.checked, "unchecked Win32 checkbox: {terms:?}");
+
+            let pro = find("Pro");
+            assert_eq!(pro.role, "radio");
+            assert!(pro.selected, "selected Win32 radio: {pro:?}");
+            assert!(!pro.checked && !pro.expanded);
+
+            let free = find("Free");
+            assert_eq!(free.role, "radio");
+            assert!(!free.selected, "unselected Win32 radio: {free:?}");
+
+            let save = find("Save");
+            assert_eq!(save.role, "button");
+            assert!(!save.checked && !save.selected && !save.expanded);
+            let raw_find = |name: &str| {
+                elems[0]
+                    .children
+                    .iter()
+                    .find(|e| e.name == name)
+                    .unwrap_or_else(|| panic!("missing raw {name:?}"))
+            };
+            assert_eq!(raw_find("Newsletter").toggle_state, Some(toggle_state::ON));
+            assert_eq!(raw_find("Terms").toggle_state, Some(toggle_state::OFF));
+            assert!(raw_find("Pro").is_selected);
+            assert!(!raw_find("Free").is_selected);
+            assert_eq!(raw_find("Save").toggle_state, None);
+            assert_eq!(raw_find("Save").expand_collapse_state, None);
+
+            let combo = children
+                .iter()
+                .find(|n| n.role == "combobox")
+                .unwrap_or_else(|| panic!("missing combobox in {children:#?}"));
+            assert!(!combo.expanded, "collapsed Win32 combobox: {combo:?}");
+            let raw_combo = elems[0]
+                .children
+                .iter()
+                .find(|e| e.control_type == control::COMBO_BOX)
+                .unwrap();
+            assert_eq!(raw_combo.expand_collapse_state, Some(expand_collapse_state::COLLAPSED));
+        });
+
+        // SAFETY: ask the test window thread to close cleanly even on panic.
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+        let _ = ui_thread.join();
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
     }
 }

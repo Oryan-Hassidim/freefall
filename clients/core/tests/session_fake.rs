@@ -1371,3 +1371,53 @@ fn filtered_query_separate_budget_and_partial_truncation() {
     assert_eq!(res["error"], json!(null));
     assert_eq!(res["matches"].as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn filtered_query_wire_result_reports_control_states() {
+    let (mut c, mut brain, h) = session(Mode::DryRun, true);
+    let cb = AxNode {
+        role: "checkbox".into(),
+        title: Some("Newsletter".into()),
+        enabled: true,
+        focused: true,
+        checked: true,
+        owner: Some(APP),
+        rect: [10, 10, 120, 24],
+        ..Default::default()
+    };
+    let radio = AxNode {
+        role: "radio".into(),
+        title: Some("Pro".into()),
+        enabled: true,
+        selected: true,
+        owner: Some(APP),
+        rect: [10, 40, 80, 24],
+        ..Default::default()
+    };
+    let combo = AxNode {
+        role: "combobox".into(),
+        title: Some("Country".into()),
+        enabled: true,
+        expanded: true,
+        owner: Some(APP),
+        rect: [10, 70, 160, 24],
+        ..Default::default()
+    };
+    h.tree.borrow_mut().extend([cb, radio, combo]);
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    brain.expect("ax.elements");
+
+    brain.say("ax.query", json!({"query_id": "q_states", "only_interactive": true}));
+    c.pump(T).unwrap();
+    let res = brain.expect("ax.result");
+    let matches = res["matches"].as_array().unwrap();
+    let states = |name: &str| matches.iter().find(|m| m["name"] == name).unwrap()["states"].clone();
+    assert_eq!(
+        states("Newsletter"),
+        json!(["enabled", "visible", "focused", "checked"])
+    );
+    assert_eq!(states("Pro"), json!(["enabled", "visible", "selected"]));
+    assert_eq!(states("Country"), json!(["enabled", "visible", "expanded"]));
+}
