@@ -207,6 +207,25 @@ const SEMANTIC: [&str; 15] = [
     "group",
 ];
 
+/// Semantic container roles that `query_ui outline` can emit unnamed (or by
+/// role), so `within="main"` / `within="table"` / `within="navigation"` resolve
+/// even when the container carries no accessible name.
+const WITHIN_ROLES: [&str; 13] = [
+    "window",
+    "document",
+    "terminal",
+    "navigation",
+    "main",
+    "banner",
+    "contentinfo",
+    "complementary",
+    "region",
+    "form",
+    "table",
+    "list",
+    "search",
+];
+
 fn node_name(n: &AxNode) -> Option<String> {
     [&n.title, &n.label, &n.placeholder]
         .into_iter()
@@ -216,7 +235,10 @@ fn node_name(n: &AxNode) -> Option<String> {
 }
 
 fn find_within<'a>(roots: &[&'a AxNode], needle: &str, binding: TargetBinding) -> Option<&'a AxNode> {
-    let needle = needle.to_lowercase();
+    let needle = needle.trim().to_lowercase();
+    if needle.is_empty() {
+        return None;
+    }
     let mut best: Option<(u8, &AxNode)> = None;
     let mut stack: Vec<&AxNode> = roots.iter().rev().copied().collect();
     while let Some(n) = stack.pop() {
@@ -226,29 +248,88 @@ fn find_within<'a>(roots: &[&'a AxNode], needle: &str, binding: TargetBinding) -
         if n.children.is_empty() {
             continue;
         }
-        if let Some(name) = node_name(n) {
+        // Exact name (0) > exact semantic container role (1) > prefix name (2) >
+        // substring name (3). This keeps `within="main"` on the `<main>` landmark
+        // instead of matching a prefix-named container like `"Main menu"`.
+        let name_rank = node_name(n).and_then(|name| {
             let lower = name.to_lowercase();
-            let rank = if lower == needle {
+            if lower == needle {
                 Some(0)
             } else if lower.starts_with(&needle) {
-                Some(1)
-            } else if lower.contains(&needle) {
                 Some(2)
+            } else if lower.contains(&needle) {
+                Some(3)
             } else {
                 None
-            };
-            if let Some(rank) = rank {
-                if best.is_none_or(|(r, _)| rank < r) {
-                    best = Some((rank, n));
-                }
-                if rank == 0 {
-                    break;
-                }
+            }
+        });
+        let role_rank = (!n.chrome
+            && ((WITHIN_ROLES.contains(&n.role.as_str()) && n.role == needle) || (n.dialog && needle == "dialog")))
+            .then_some(1);
+        let rank = match (name_rank, role_rank) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        if let Some(rank) = rank {
+            if best.is_none_or(|(r, _)| rank < r) {
+                best = Some((rank, n));
+            }
+            if rank == 0 {
+                break;
             }
         }
         stack.extend(n.children.iter().rev());
     }
     best.map(|(_, n)| n)
+}
+
+/// Whether `roots` already contains any non-chrome client node matching the
+/// visibility/interactivity filter. Used when `within` misses so a nonexistent
+/// section name on a rich tree returns 0 matches without falsely flagging
+/// `fallback_recommended` (which would trigger a 200ms lazy-tree retry).
+fn has_client_content(
+    roots: &[AxNode],
+    binding: TargetBinding,
+    frame: [u32; 2],
+    only_visible: bool,
+    only_interactive: bool,
+    max_depth: usize,
+    deadline: Instant,
+) -> (bool, bool) {
+    let mut visited = 0usize;
+    type Item<'a> = (&'a AxNode, usize, bool, bool);
+    let mut stack: Vec<Item> = roots.iter().rev().map(|n| (n, 0, false, false)).collect();
+    while let Some((n, depth, under_chrome, caption_siblings)) = stack.pop() {
+        visited += 1;
+        if visited > MAX_VISITED {
+            return (false, false);
+        }
+        if visited % 64 == 0 && Instant::now() >= deadline {
+            return (false, true);
+        }
+        if n.secure || n.owner != Some(binding) {
+            continue;
+        }
+        let (cx, cy) = (n.rect[0] + n.rect[2] / 2, n.rect[1] + n.rect[3] / 2);
+        let visible =
+            n.rect[2] > 0 && n.rect[3] > 0 && cx >= 0 && cy >= 0 && cx < frame[0] as i64 && cy < frame[1] as i64;
+        let interactive = INTERACTIVE.contains(&n.role.as_str());
+        let next_under_chrome = under_chrome || is_chrome_container(n);
+        let chrome = is_window_chrome(n, under_chrome, caption_siblings);
+        if (!only_visible || visible) && (!only_interactive || interactive) && !chrome {
+            return (true, false);
+        }
+        if depth < max_depth {
+            let child_caption_siblings = has_caption_siblings(&n.children);
+            stack.extend(
+                n.children
+                    .iter()
+                    .rev()
+                    .map(|c| (c, depth + 1, next_under_chrome, child_caption_siblings)),
+            );
+        }
+    }
+    (false, Instant::now() >= deadline)
 }
 
 fn descendant_summary(n: &AxNode, binding: TargetBinding) -> Option<String> {
@@ -426,12 +507,27 @@ pub fn run_query(
     if q.outline == Some(true) {
         return run_outline(&scoped, binding, frame, max_results_early, deadline);
     }
-    let roots_owned: Vec<AxNode> = scoped.iter().map(|n| (*n).clone()).collect();
-    let roots: &[AxNode] = &roots_owned;
     let only_visible = q.only_visible.unwrap_or(true);
     let only_interactive = q.only_interactive.unwrap_or(true);
     let max_depth = (q.max_depth.unwrap_or(24) as usize).min(32);
     let max_results = (q.max_results.unwrap_or(40) as usize).clamp(1, 150);
+    if q.within.is_some() && scoped.is_empty() {
+        let (rich, timed_out) = has_client_content(
+            roots,
+            binding,
+            frame,
+            only_visible,
+            only_interactive,
+            max_depth,
+            deadline,
+        );
+        return QueryOutcome {
+            matches: Vec::new(),
+            truncated: timed_out,
+            fallback_recommended: !rich || timed_out,
+            error: timed_out.then(|| "ax_timeout".to_string()),
+        };
+    }
     // One walk, several needles: text_contains_any lets a single query
     // look for a heading, a label and a value at once. Matches are ranked
     // exact > prefix > substring (then term order) before the cap, so a
@@ -455,7 +551,12 @@ pub fn run_query(
     // Each node with its nearest named ancestor and the dialog text it sits
     // in, as in the element table: the safety gate reads both.
     type Item<'a> = (&'a AxNode, usize, Option<String>, Option<String>, bool, bool);
-    let mut stack: Vec<Item> = roots.iter().rev().map(|n| (n, 0, None, None, false, false)).collect();
+    let mut stack: Vec<Item> = scoped
+        .iter()
+        .rev()
+        .copied()
+        .map(|n| (n, 0, None, None, false, false))
+        .collect();
     while let Some((n, depth, ancestor, dialog, under_chrome, caption_siblings)) = stack.pop() {
         visited += 1;
         if visited > MAX_VISITED {
@@ -1138,5 +1239,90 @@ mod tests {
             .find(|m| m.name.as_deref() == Some("HiddenSize"))
             .unwrap();
         assert_eq!(hidden.states, ["enabled"]);
+    }
+
+    #[test]
+    fn within_matches_unnamed_semantic_landmark_roles_over_prefix_names() {
+        let mut main_menu = node("navigation", "Main menu", [0, 0, 200, 300]);
+        main_menu.children = vec![node("text", "Navigation item", [10, 20, 100, 20])];
+
+        let mut main = node("main", "", [200, 0, 800, 800]);
+        main.title = None;
+        main.children = vec![
+            node("heading", "Albert Einstein", [220, 20, 400, 40]),
+            node("text", "(14 March 1879", [220, 80, 300, 20]),
+        ];
+
+        let mut table = node("table", "", [700, 100, 300, 400]);
+        table.title = None;
+        table.children = vec![node("cell", "14 March 1879", [720, 120, 200, 20])];
+
+        let mut dialog = node("group", "", [300, 200, 300, 200]);
+        dialog.title = None;
+        dialog.dialog = true;
+        dialog.children = vec![node("button", "Confirm", [350, 320, 80, 24])];
+
+        let mut root = node("window", "Albert Einstein - Wikipedia", [0, 0, 1280, 800]);
+        root.children = vec![main_menu, main, table, dialog];
+
+        // `within="main"` must hit the unnamed `<main>` landmark, not `"Main menu"`.
+        let mut q = query();
+        q.within = Some("main".into());
+        q.roles = Some(vec!["text".into()]);
+        q.only_interactive = Some(false);
+        let out = run(std::slice::from_ref(&root), &q);
+        assert_eq!(out.matches.len(), 1);
+        assert_eq!(out.matches[0].name.as_deref(), Some("(14 March 1879"));
+        assert!(!out.fallback_recommended);
+
+        // Exact container name `"Main menu"` still resolves directly.
+        let mut q_menu = query();
+        q_menu.within = Some("Main menu".into());
+        q_menu.roles = Some(vec!["text".into()]);
+        q_menu.only_interactive = Some(false);
+        let out = run(std::slice::from_ref(&root), &q_menu);
+        assert_eq!(out.matches.len(), 1);
+        assert_eq!(out.matches[0].name.as_deref(), Some("Navigation item"));
+
+        // `within="table"` and `within="dialog"` also resolve unnamed semantic containers.
+        let mut q_table = query();
+        q_table.within = Some("table".into());
+        q_table.roles = Some(vec!["cell".into()]);
+        let out = run(std::slice::from_ref(&root), &q_table);
+        assert_eq!(out.matches.len(), 1);
+        assert_eq!(out.matches[0].name.as_deref(), Some("14 March 1879"));
+
+        let mut q_dialog = query();
+        q_dialog.within = Some("dialog".into());
+        q_dialog.roles = Some(vec!["button".into()]);
+        let out = run(&[root], &q_dialog);
+        assert_eq!(out.matches.len(), 1);
+        assert_eq!(out.matches[0].name.as_deref(), Some("Confirm"));
+    }
+
+    #[test]
+    fn missed_within_in_rich_tree_does_not_recommend_fallback() {
+        let mut root = node("window", "Albert Einstein - Wikipedia", [0, 0, 1280, 800]);
+        root.children = vec![
+            node("cell", "Born", [700, 120, 80, 20]),
+            node("cell", "14 March 1879", [790, 120, 200, 20]),
+        ];
+        // `"Born"` is a leaf cell, so `within="Born"` misses; the tree has rich
+        // client content, so fallback must stay false (no bogus retry/screenshot).
+        let mut q = query();
+        q.within = Some("Born".into());
+        q.roles = Some(vec!["cell".into()]);
+        let out = run(&[root], &q);
+        assert!(out.matches.is_empty());
+        assert!(!out.fallback_recommended);
+        assert!(out.error.is_none());
+        assert!(!out.truncated);
+
+        // On a chrome-only tree, missed `within` still recommends fallback so lazy retry runs.
+        let chrome_root = chrome_only_window();
+        let out = run(&[chrome_root], &q);
+        assert!(out.matches.is_empty());
+        assert!(out.fallback_recommended);
+        assert!(out.error.is_none());
     }
 }

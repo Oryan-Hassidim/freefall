@@ -1585,3 +1585,61 @@ fn filtered_query_retries_chrome_only_tree_with_backoff_within_budget() {
     assert_eq!(res["truncated"], json!(true));
     assert_eq!(res["fallback_recommended"], json!(true));
 }
+
+#[test]
+fn within_landmark_resolves_and_missed_within_on_rich_tree_skips_lazy_retry() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    let mut main = AxNode {
+        role: "main".into(),
+        title: None,
+        enabled: true,
+        owner: Some(APP),
+        rect: [200, 0, 800, 700],
+        ..Default::default()
+    };
+    main.children.push(AxNode {
+        role: "text".into(),
+        title: Some("(14 March 1879".into()),
+        enabled: true,
+        owner: Some(APP),
+        rect: [240, 100, 220, 24],
+        ..Default::default()
+    });
+    h.tree.borrow_mut().push(main);
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    brain.expect("ax.elements");
+
+    // 1. `within="main"` matches the unnamed `<main>` landmark in one read.
+    let reads_before = h.ax_reads.borrow().len();
+    brain.say(
+        "ax.query",
+        json!({"query_id": "q_main", "within": "main", "roles": ["text"],
+               "only_visible": true, "only_interactive": false, "timeout_ms": 400}),
+    );
+    c.pump(T).unwrap();
+    let res = brain.expect("ax.result");
+    assert_eq!(h.ax_reads.borrow().len(), reads_before + 1);
+    assert_eq!(res["fallback_recommended"], json!(false));
+    assert_eq!(res["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(res["matches"][0]["name"], json!("(14 March 1879"));
+
+    // 2. Missed `within` on a rich tree returns 0 matches without fallback or lazy retry.
+    let reads_before = h.ax_reads.borrow().len();
+    brain.say(
+        "ax.query",
+        json!({"query_id": "q_miss", "within": "Nonexistent", "roles": ["text"],
+               "only_visible": true, "only_interactive": false, "timeout_ms": 400}),
+    );
+    c.pump(T).unwrap();
+    let res = brain.expect("ax.result");
+    assert_eq!(
+        h.ax_reads.borrow().len(),
+        reads_before + 1,
+        "missed within on rich tree must not trigger 200ms lazy retry"
+    );
+    assert_eq!(res["fallback_recommended"], json!(false));
+    assert_eq!(res["error"], json!(null));
+    assert_eq!(res["matches"], json!([]));
+}
