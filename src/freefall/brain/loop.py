@@ -2085,6 +2085,8 @@ class Brain:
         state = "; ".join(describe_element(el) for el in last_elements[:12])
         tail = f"state now: {state}" if state else "state now: no elements in the last query"
         tail += ". Next turn is a fresh accessibility query (no screenshot); write screenshot if you need to see it."
+        if failure is None:
+            tail += " The recipe already ran; do not run it again. If the task is complete, reply done with a summary."
         self.feedback.append("\n".join([head, *report, tail]))
         self.print(f"  {head}")
         self._log("recipe", steps=len(steps), completed=completed, failed_step=failed_at or None)
