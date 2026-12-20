@@ -361,8 +361,15 @@ class _Parser:
         if verb == "assert":
             step = Step(verb, assertion=self.assertion())
         elif verb == "report":
-            text = self.string("the report text", MAX_REPORT_CHARS)
-            step = Step(verb, text=text)
+            nxt = self.peek()
+            if nxt is not None and nxt.kind == "ident" and nxt.value == "capture":
+                self.next()
+                self.expect_punct("(", "after capture")
+                step = Step("capture", selector=self.selector())
+                self.expect_punct(")", "to close capture(...)")
+            else:
+                text = self.string("the report text", MAX_REPORT_CHARS)
+                step = Step(verb, text=text)
         elif verb == "press":
             nxt = self.peek()
             if nxt is not None and nxt.kind == "string":
