@@ -91,10 +91,12 @@ const _: () = {
 const MAX_NODES: usize = 3000;
 const MAX_SCAN_NODES: usize = 25_000;
 const MAX_DEPTH: usize = 40;
+/// Materialization cap for `tree_for_table` cache-miss builds.
+const TABLE_TREE_BUDGET: std::time::Duration = std::time::Duration::from_secs(4);
 /// Polling bounds when a browser window is caught mid-navigation (no populated
 /// `document` yet): short sleeps within the materialization deadline let the
 /// new page finish exposing its UIA document instead of returning an empty turn.
-const NAV_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+const NAV_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(120);
 const NAV_WAIT_CAP: std::time::Duration = std::time::Duration::from_millis(1500);
 const NAV_BUILD_HEADROOM: std::time::Duration = std::time::Duration::from_millis(1000);
 
@@ -255,8 +257,9 @@ impl WinAx {
                 (r.right - r.left) as i64,
                 (r.bottom - r.top) as i64,
             ];
-            let is_dialog = cached_bool(e, property::IS_DIALOG);
-            let is_modal = cached_bool(e, property::WINDOW_IS_MODAL);
+            let is_leaf_content = matches!(control_type, control::TEXT | control::IMAGE | control::HYPERLINK);
+            let is_dialog = !is_leaf_content && cached_bool(e, property::IS_DIALOG);
+            let is_modal = !is_leaf_content && cached_bool(e, property::WINDOW_IS_MODAL);
             let aria_role = cached_string(e, property::ARIA_ROLE);
             let automation_id = e.CachedAutomationId().map(|s| s.to_string()).unwrap_or_default();
             let mut out = UiaElement {
@@ -273,9 +276,17 @@ impl WinAx {
                 help_text: e.CachedHelpText().map(|s| s.to_string()).unwrap_or_default(),
                 is_enabled: e.CachedIsEnabled().map(|b| b.as_bool()).unwrap_or(false),
                 has_keyboard_focus: e.CachedHasKeyboardFocus().map(|b| b.as_bool()).unwrap_or(false),
-                toggle_state: cached_i32(e, property::TOGGLE_STATE),
-                is_selected: cached_bool(e, property::SELECTION_ITEM_IS_SELECTED),
-                expand_collapse_state: cached_i32(e, property::EXPAND_COLLAPSE_STATE),
+                toggle_state: if is_leaf_content {
+                    None
+                } else {
+                    cached_i32(e, property::TOGGLE_STATE)
+                },
+                is_selected: !is_leaf_content && cached_bool(e, property::SELECTION_ITEM_IS_SELECTED),
+                expand_collapse_state: if is_leaf_content {
+                    None
+                } else {
+                    cached_i32(e, property::EXPAND_COLLAPSE_STATE)
+                },
                 is_password,
                 process_id: e.CachedProcessId().unwrap_or(0) as u32,
                 class_name: e.CachedClassName().map(|s| s.to_string()).unwrap_or_default(),
@@ -335,6 +346,7 @@ impl WinAx {
         frame: [u32; 2],
         opts: TreeOptions,
         save_live: bool,
+        nav_poll: bool,
     ) -> Result<TreeRead, String> {
         let query_opts = TreeOptions {
             // A filtered query reads one level past its depth cap so the
@@ -465,7 +477,7 @@ impl WinAx {
                 truncated: state.truncated,
                 timed_out: state.timed_out,
             };
-            if save_live || !uia::is_navigating_browser(&roots, &superset) {
+            if save_live || !nav_poll || !uia::is_navigating_browser(&roots, &superset) {
                 break;
             }
             let now = Instant::now();
@@ -547,7 +559,29 @@ impl Accessibility for WinAx {
             outline: false,
             only_visible: false,
         };
-        Ok(self.read_tree(target, region, frame, opts, true)?.nodes)
+        Ok(self.read_tree(target, region, frame, opts, true, false)?.nodes)
+    }
+
+    fn tree_for_table(
+        &mut self,
+        target: TargetBinding,
+        region: [f64; 4],
+        frame: [u32; 2],
+    ) -> Result<Vec<AxNode>, String> {
+        // Reuse/populate the superset cache so periodic captures do not stall
+        // the single-threaded client loop with redundant UIA builds, and
+        // startup / post-navigation captures warm the cache for `query_ui`.
+        // `nav_poll = false` avoids sleeping inside periodic capture when a
+        // browser is still mid-navigation; the nav-cache guard keeps that
+        // transient tree out of the cache for `query_ui` to poll cleanly.
+        let opts = TreeOptions {
+            read_values: true,
+            max_depth: MAX_DEPTH,
+            deadline: Some(Instant::now() + TABLE_TREE_BUDGET),
+            outline: false,
+            only_visible: true,
+        };
+        Ok(self.read_tree(target, region, frame, opts, false, false)?.nodes)
     }
 
     fn tree_with_options(
@@ -557,7 +591,7 @@ impl Accessibility for WinAx {
         frame: [u32; 2],
         options: TreeOptions,
     ) -> Result<TreeRead, String> {
-        self.read_tree(target, region, frame, options, false)
+        self.read_tree(target, region, frame, options, false, true)
     }
 
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
@@ -1012,13 +1046,37 @@ mod tests {
             assert_eq!(ax.build_cache_calls, 1);
             assert_eq!(visible, visible_again);
 
-            // Window title change invalidates the cache.
+            // 4b) tree_for_table hits the same superset cache with zero extra BuildCache calls.
+            let cached_table_tree = ax.tree_for_table(target, region, frame).unwrap();
+            assert_eq!(ax.build_cache_calls, 1, "tree_for_table must reuse superset cache");
+            let (cached_table, _) = element_table(&cached_table_tree, target, frame);
+            assert!(
+                cached_table
+                    .iter()
+                    .any(|e| e.role == "button" && e.title.as_deref() == Some("Save")),
+                "cached tree_for_table must preserve visible table controls"
+            );
+            assert!(
+                cached_table
+                    .iter()
+                    .any(|e| e.role == "field" && e.value.as_deref() == Some("einstein-1879")),
+                "cached tree_for_table must preserve field values"
+            );
+
+            // Window title change invalidates the cache; tree_for_table populates it
+            // for subsequent filtered queries (avoiding startup/post-nav double builds).
             // SAFETY: valid test window handle.
             unsafe {
                 SetWindowTextW(hwnd, w!("Cache Test v2")).unwrap();
             }
-            let after_title = ax.tree_with_options(target, region, frame, visible_opts).unwrap();
+            let warmed_by_table = ax.tree_for_table(target, region, frame).unwrap();
             assert_eq!(ax.build_cache_calls, 2, "title change must invalidate cache");
+            assert_eq!(warmed_by_table[0].title.as_deref(), Some("Cache Test v2"));
+            let after_title = ax.tree_with_options(target, region, frame, visible_opts).unwrap();
+            assert_eq!(
+                ax.build_cache_calls, 2,
+                "filtered query after tree_for_table must reuse warmed superset cache"
+            );
             assert_eq!(after_title.nodes[0].title.as_deref(), Some("Cache Test v2"));
 
             // Shared input counter bump invalidates the cache.

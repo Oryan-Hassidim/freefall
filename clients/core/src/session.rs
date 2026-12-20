@@ -204,8 +204,10 @@ impl<T: Transport> Client<T> {
     /// Answer a filtered `ax.query` (`query_ui`): filter natively in the
     /// client, send only compact matches. `app_name` is an assertion
     /// against the bound target; a mismatch reads nothing and names no
-    /// other app. An empty tree gets one short retry (Chromium/Electron
-    /// build their accessibility tree lazily on first touch).
+    /// other app. A tree with no client content (empty or window-chrome only,
+    /// where `fallback_recommended` is set without error or truncation) gets
+    /// one short retry (Chromium/Electron build their accessibility tree
+    /// lazily on first touch).
     fn answer_filtered_query(&mut self, q: &AxQuery, app: Option<String>) -> Result<(), String> {
         let t0 = Instant::now();
         let (materialize_budget, filter_budget) = crate::query::budgets(q.timeout_ms);
@@ -248,12 +250,13 @@ impl<T: Transport> Client<T> {
                 for attempt in 0..2 {
                     if attempt > 0 {
                         // Lazy tree: give it a moment, still inside the materialization deadline.
+                        const RETRY_BACKOFF: Duration = Duration::from_millis(200);
                         const MIN_RETRY_LEFT: Duration = Duration::from_millis(20);
                         let left = materialize_deadline.saturating_duration_since(Instant::now());
-                        if left < MIN_RETRY_LEFT {
+                        if left <= MIN_RETRY_LEFT {
                             break;
                         }
-                        std::thread::sleep(left.min(Duration::from_millis(50)));
+                        std::thread::sleep(left.saturating_sub(MIN_RETRY_LEFT).min(RETRY_BACKOFF));
                         if Instant::now() >= materialize_deadline {
                             break;
                         }
@@ -274,10 +277,9 @@ impl<T: Transport> Client<T> {
                                 // Never return a window-only outline on budget expiry without truncated=true.
                                 out.truncated = true;
                             }
-                            let retry = out.matches.is_empty()
-                                && out.fallback_recommended
+                            let retry = out.fallback_recommended
                                 && out.error.is_none()
-                                && !read.truncated
+                                && !out.truncated
                                 && !backend_timed_out
                                 && Instant::now() < materialize_deadline;
                             outcome = Some(out);
@@ -464,7 +466,7 @@ impl<T: Transport> Client<T> {
     }
 
     fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
-        let tree = self.b.ax.tree(target, region, size)?;
+        let tree = self.b.ax.tree_for_table(target, region, size)?;
         let (elements, truncated) = privacy::element_table(&tree, target, size);
         if self.last_table.as_ref() == Some(&(elements.clone(), size))
             && let Some((table, _)) = self.tables.back()
@@ -560,7 +562,7 @@ impl<T: Transport> Client<T> {
                 } else {
                     let (elements, frame) = match (self.binding(), self.frames.back().map(|(_, m)| *m)) {
                         (Some(target), Some(m)) => {
-                            let tree = self.b.ax.tree(target, m.region, m.frame)?;
+                            let tree = self.b.ax.tree_for_table(target, m.region, m.frame)?;
                             (privacy::element_table(&tree, target, m.frame).0, Some(m.frame))
                         }
                         _ => (Vec::new(), None),

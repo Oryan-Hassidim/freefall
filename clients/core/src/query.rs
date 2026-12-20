@@ -524,8 +524,6 @@ pub fn run_query(
     if q.outline == Some(true) {
         return run_outline(&scoped, binding, frame, max_results_early, deadline);
     }
-    let roots_owned: Vec<AxNode> = scoped.iter().map(|n| (*n).clone()).collect();
-    let roots: &[AxNode] = &roots_owned;
     let only_visible = q.only_visible.unwrap_or(true);
     let only_interactive = q.only_interactive.unwrap_or(true);
     let max_depth = (q.max_depth.unwrap_or(24) as usize).min(32);
@@ -554,9 +552,10 @@ pub fn run_query(
     // Each node with its nearest named ancestor and the dialog text it sits
     // in, as in the element table: the safety gate reads both.
     type Item<'a> = (&'a AxNode, usize, Option<String>, Option<String>, bool, bool, bool, bool);
-    let mut stack: Vec<Item> = roots
+    let mut stack: Vec<Item> = scoped
         .iter()
         .rev()
+        .copied()
         .map(|n| (n, 0, None, None, false, false, false, false))
         .collect();
     let max_visited = if !only_visible { MAX_VISITED_OUTLINE } else { MAX_VISITED };
@@ -727,8 +726,10 @@ pub fn run_query(
     // Chrome stays matchable: an explicit text query that found its chrome
     // control (e.g. text "close") is a success, not a fallback case. A
     // chrome-only tree under any other query still recommends vision.
-    if matches.len() > max_results {
-        if needles.is_empty() && matches.iter().any(|m| heading_level(m).is_some()) {
+    let was_over_cap = matches.len() > max_results;
+    let has_headings = needles.is_empty() && matches.iter().any(|m| heading_level(m).is_some());
+    if was_over_cap || (truncated && has_headings) {
+        if has_headings {
             let mut indexed: Vec<(usize, AxQueryElement, bool)> = matches
                 .into_iter()
                 .zip(match_aux)
@@ -743,7 +744,7 @@ pub fn run_query(
                 // Stop cleanly at the complete h1/h2 tier rather than filling
                 // leftover slots with a lopsided slice of Section 1's h3s.
                 indexed.retain(|(_, m, aux)| !aux && heading_priority(m) == 0);
-            } else {
+            } else if indexed.len() > max_results {
                 indexed.sort_by_key(|(i, m, aux)| (heading_priority(m) + if *aux { 4 } else { 0 }, *i));
                 indexed.truncate(max_results);
                 indexed.sort_by_key(|(i, _, _)| *i);
@@ -758,7 +759,9 @@ pub fn run_query(
         for (i, m) in matches.iter_mut().enumerate() {
             m.id = i as u32 + 1;
         }
-        truncated = true;
+        if was_over_cap {
+            truncated = true;
+        }
     } else if q.roles.is_none() && needles.is_empty() && ranks.iter().any(|r| r.0 == 0) && ranks.iter().any(|r| r.0 > 0)
     {
         // In a browser default interactive dump, list webpage controls inside
@@ -1420,5 +1423,41 @@ mod tests {
         let out_f = run(&[root], &q_f);
         assert_eq!(out_f.matches.len(), 1);
         assert_eq!(out_f.matches[0].role, "searchfield");
+    }
+
+    #[test]
+    fn truncated_heading_query_prunes_deep_subheadings_even_below_max_results() {
+        // Large articles can hit MAX_VISITED_OUTLINE before finding 40 headings,
+        // leaving a lopsided slice of Section 1's [h3]s alongside h1/h2s.
+        let mut doc = node("document", "Albert Einstein - Wikipedia", [0, 80, 1280, 720]);
+        let mut main = node("main", "", [100, 100, 1000, 600]);
+        main.children.push(node("heading", "[h1] Albert Einstein", [120, 120, 400, 40]));
+        main.children.push(node("heading", "[h2] Life and career", [120, 200, 400, 30]));
+        for i in 1..=5 {
+            main.children.push(node("heading", &format!("[h3] Early {i}"), [120, 240 + i * 30, 400, 24]));
+        }
+        main.children.push(node("heading", "[h2] Scientific career", [120, 500, 400, 30]));
+        main.children.push(node("heading", "[h2] Legacy", [120, 600, 400, 30]));
+        // Add enough filler text nodes after Legacy so the walk hits MAX_VISITED_OUTLINE.
+        for i in 0..MAX_VISITED_OUTLINE {
+            main.children.push(node("text", &format!("p{i}"), [120, 700, 400, 20]));
+        }
+        doc.children = vec![main];
+        let mut root = node("window", "Albert Einstein - Wikipedia", [0, 0, 1280, 800]);
+        root.children.push(doc);
+
+        let mut q = query();
+        q.roles = Some(vec!["heading".into()]);
+        q.only_visible = Some(false);
+        q.only_interactive = Some(false);
+        q.max_results = Some(40);
+        let out = run(&[root], &q);
+        assert!(out.truncated);
+        let names: Vec<&str> = out.matches.iter().filter_map(|m| m.name.as_deref()).collect();
+        assert_eq!(
+            names,
+            vec!["[h1] Albert Einstein", "[h2] Life and career", "[h2] Scientific career", "[h2] Legacy"],
+            "truncated heading walk with >=4 main h1/h2 headings must prune h3 subheadings"
+        );
     }
 }

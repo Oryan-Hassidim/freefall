@@ -331,6 +331,25 @@ fn wait_for_task<T: Transport>(
     budget: Duration,
     mut elapsed: impl FnMut() -> Duration,
 ) -> Result<(), String> {
+    const CAPTURE_INTERVAL: Duration = Duration::from_secs(1);
+    const QUERY_BATCH_GRACE: Duration = Duration::from_millis(20);
+    const MAX_DRAIN_PER_TICK: usize = 8;
+
+    fn event_outcome(event: Option<&BrainEvent>) -> Option<Result<(), String>> {
+        match event {
+            Some(BrainEvent::TaskUpdated(t)) => match t.state.as_str() {
+                "done" => Some(Ok(())),
+                "stopped" => Some(Err("task stopped".into())),
+                _ => None,
+            },
+            // The brain refused the request before any task existed: no task
+            // will ever end, so stop now with its words instead of waiting
+            // out --seconds and saying "timed out".
+            Some(BrainEvent::Error(e)) if REFUSED_REQUEST.contains(&e.code.as_str()) => Some(Err(e.message.clone())),
+            _ => None,
+        }
+    }
+
     let mut last_frame = Duration::ZERO;
     loop {
         let remaining = budget.saturating_sub(elapsed());
@@ -341,28 +360,47 @@ fn wait_for_task<T: Transport>(
         if c.stopped() {
             return Ok(());
         }
-        let event = c.pump(remaining.min(Duration::from_millis(100)))?;
+        let mut event = c.pump(remaining.min(Duration::from_millis(100)))?;
         if c.stopped() {
             return Ok(()); // Esc twice while a batch ran
         }
-        match event {
-            Some(BrainEvent::TaskUpdated(t)) => match t.state.as_str() {
-                "done" => return Ok(()),
-                "stopped" => return Err("task stopped".into()),
-                _ => {}
-            },
-            // The brain refused the request before any task existed: no task
-            // will ever end, so stop now with its words instead of waiting
-            // out --seconds and saying "timed out".
-            Some(BrainEvent::Error(e)) if REFUSED_REQUEST.contains(&e.code.as_str()) => return Err(e.message),
-            _ => {}
+        if let Some(done) = event_outcome(event.as_ref()) {
+            return done;
         }
         // A read can cross both the refresh interval and the task timeout.
         let now = elapsed();
         if now >= budget {
             break;
         }
-        if now.saturating_sub(last_frame) >= Duration::from_secs(1) {
+        if now.saturating_sub(last_frame) >= CAPTURE_INTERVAL {
+            // When a filtered query just finished, drain any back-to-back
+            // `ax.query` calls in the same turn (or an immediate `done`)
+            // before running periodic capture so capture never wedges mid-batch.
+            let mut drained = 0;
+            while matches!(event, Some(BrainEvent::AxQuery(_))) && drained < MAX_DRAIN_PER_TICK {
+                let left = budget.saturating_sub(elapsed());
+                if left.is_zero() {
+                    break;
+                }
+                c.poll_user()?;
+                if c.stopped() {
+                    return Ok(());
+                }
+                event = c.pump(left.min(QUERY_BATCH_GRACE))?;
+                if c.stopped() {
+                    return Ok(());
+                }
+                if let Some(done) = event_outcome(event.as_ref()) {
+                    return done;
+                }
+                drained += 1;
+            }
+            if drained > 0 {
+                let now = elapsed();
+                if now >= budget {
+                    break;
+                }
+            }
             c.capture_once()?;
             last_frame = elapsed();
         }
@@ -496,6 +534,101 @@ mod tests {
         assert!(sent.is_empty(), "nothing went back to the brain: {sent:?}");
         assert!(h.posted.borrow().is_empty(), "no input was posted");
         assert!(h.ax_reads.borrow().is_empty(), "no element table was read");
+    }
+
+    #[test]
+    fn wait_for_task_drains_batched_queries_and_done_before_periodic_capture() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::{Incoming, mem_pair};
+        use serde_json::json;
+        use std::cell::Cell;
+
+        let (transport, mut brain) = mem_pair();
+        let (backends, _h) = fakes::backends(Some(FAKE_TARGET));
+        let mut cfg = ClientConfig::new("test");
+        cfg.scope = CaptureScope::Private {
+            display: 1,
+            binding: FAKE_TARGET,
+            name: "Edge".into(),
+        };
+        let mut c = Client::new(cfg, transport, backends);
+        brain
+            .send_text(encode(
+                ev::SESSION_CREATED,
+                Some("s_1"),
+                0.0,
+                1,
+                &json!({"session": "s_1", "brain": "freefall/0.2"}),
+            ))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        let _ = brain.recv(Duration::from_secs(1)).unwrap(); // session.create
+        assert!(c.capture_once().unwrap());
+        // Drain initial frame + meta + table.
+        let _ = brain.recv(Duration::from_secs(1)).unwrap();
+        let _ = brain.recv(Duration::from_secs(1)).unwrap();
+        let _ = brain.recv(Duration::from_secs(1)).unwrap();
+
+        // Queue two filtered queries followed immediately by task done.
+        // Simulated clock jumps past 1s on the first pump so a periodic capture
+        // is already due; wait_for_task must drain the batch + done without
+        // interleaving another ScreenFrame/ax.elements capture.
+        brain
+            .send_text(encode(
+                ev::AX_QUERY,
+                Some("s_1"),
+                1.0,
+                2,
+                &json!({"query_id": "q1", "only_visible": true}),
+            ))
+            .unwrap();
+        brain
+            .send_text(encode(
+                ev::AX_QUERY,
+                Some("s_1"),
+                1.0,
+                3,
+                &json!({"query_id": "q2", "only_visible": true}),
+            ))
+            .unwrap();
+        brain
+            .send_text(encode(
+                ev::TASK_UPDATED,
+                Some("s_1"),
+                1.0,
+                4,
+                &json!({"task_id": 1, "state": "done", "title": "t"}),
+            ))
+            .unwrap();
+
+        let calls = Cell::new(0u64);
+        let outcome = wait_for_task(&mut c, Duration::from_secs(5), || {
+            let n = calls.get();
+            calls.set(n + 1);
+            if n == 0 {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(1200)
+            }
+        });
+        assert_eq!(outcome, Ok(()));
+
+        let mut seen = Vec::new();
+        while let Ok(Some(msg)) = brain.recv(Duration::from_millis(50)) {
+            match msg {
+                Incoming::Binary(_) => seen.push("media".to_string()),
+                Incoming::Text(t) => {
+                    let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+                    seen.push(v["type"].as_str().unwrap_or_default().to_string());
+                }
+                Incoming::Closed => break,
+            }
+        }
+        assert_eq!(
+            seen,
+            vec![ev::AX_RESULT, ev::AX_RESULT],
+            "batched queries and done must drain before periodic capture fires"
+        );
     }
 
     #[test]
