@@ -91,6 +91,12 @@ const _: () = {
 const MAX_NODES: usize = 3000;
 const MAX_SCAN_NODES: usize = 25_000;
 const MAX_DEPTH: usize = 40;
+/// Polling bounds when a browser window is caught mid-navigation (no populated
+/// `document` yet): short sleeps within the materialization deadline let the
+/// new page finish exposing its UIA document instead of returning an empty turn.
+const NAV_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+const NAV_WAIT_CAP: std::time::Duration = std::time::Duration::from_millis(1500);
+const NAV_BUILD_HEADROOM: std::time::Duration = std::time::Duration::from_millis(1000);
 
 type PendingValues = Vec<(Vec<usize>, IUIAutomationElement)>;
 
@@ -393,80 +399,99 @@ impl WinAx {
         };
         let max_kept = if save_live { MAX_NODES } else { MAX_SCAN_NODES };
         let max_scanned = if save_live { MAX_NODES } else { MAX_SCAN_NODES };
-        let mut state = WalkState {
-            read_values: query_opts.read_values,
-            collect_pending_values: !save_live,
-            max_depth: if save_live { query_opts.max_depth } else { MAX_DEPTH },
-            save_live,
-            kept: 0,
-            scanned: 0,
-            max_kept,
-            max_scanned,
-            value_deadline: query_opts.deadline,
-            walk_deadline: query_opts.deadline,
-            truncated: false,
-            timed_out: false,
-            path: Vec::new(),
-            pending_values: Vec::new(),
-        };
-        let mut roots = Vec::new();
-        for hwnd in ax_hwnds {
-            if state.kept >= state.max_kept || state.scanned >= state.max_scanned {
-                state.truncated = true;
-                break;
-            }
-            if query_opts.deadline.is_some_and(|d| Instant::now() >= d) {
-                state.truncated = true;
-                state.timed_out = true;
-                break;
-            }
-            // A Store app is read from its CoreWindow: the frame around it
-            // belongs to the frame host, and to_ax drops other processes' nodes.
-            let (pid, root) = probe::owner_of(probe::hwnd(hwnd));
-            if pid != target.pid {
-                continue; // changed owner between the list and the read
-            }
-            #[cfg(test)]
-            {
-                self.build_cache_calls += 1;
-            }
-            // SAFETY: a window of the target, checked just above.
-            let root = match unsafe { self.uia.ElementFromHandleBuildCache(probe::hwnd(root), &self.cache) } {
-                Ok(r) => r,
-                Err(_) => continue, // closed between the list and the read
+        let nav_wait_until = Instant::now() + NAV_WAIT_CAP;
+        let mut state;
+        let mut roots;
+        let mut superset;
+        loop {
+            state = WalkState {
+                read_values: query_opts.read_values,
+                collect_pending_values: !save_live,
+                max_depth: if save_live { query_opts.max_depth } else { MAX_DEPTH },
+                save_live,
+                kept: 0,
+                scanned: 0,
+                max_kept,
+                max_scanned,
+                value_deadline: query_opts.deadline,
+                walk_deadline: query_opts.deadline,
+                truncated: false,
+                timed_out: false,
+                path: Vec::new(),
+                pending_values: Vec::new(),
             };
-            let after_build = Instant::now();
-            if query_opts.deadline.is_some_and(|md| after_build >= md) {
-                state.timed_out = true;
+            roots = Vec::new();
+            for &hwnd in &ax_hwnds {
+                if state.kept >= state.max_kept || state.scanned >= state.max_scanned {
+                    state.truncated = true;
+                    break;
+                }
+                if query_opts.deadline.is_some_and(|d| Instant::now() >= d) {
+                    state.truncated = true;
+                    state.timed_out = true;
+                    break;
+                }
+                // A Store app is read from its CoreWindow: the frame around it
+                // belongs to the frame host, and to_ax drops other processes' nodes.
+                let (pid, root) = probe::owner_of(probe::hwnd(hwnd));
+                if pid != target.pid {
+                    continue; // changed owner between the list and the read
+                }
+                #[cfg(test)]
+                {
+                    self.build_cache_calls += 1;
+                }
+                // SAFETY: a window of the target, checked just above.
+                let root = match unsafe { self.uia.ElementFromHandleBuildCache(probe::hwnd(root), &self.cache) } {
+                    Ok(r) => r,
+                    Err(_) => continue, // closed between the list and the read
+                };
+                let after_build = Instant::now();
+                if query_opts.deadline.is_some_and(|md| after_build >= md) {
+                    state.timed_out = true;
+                }
+                state.walk_deadline = uia::walk_deadline_after_build(query_opts.deadline, after_build);
+                state.path.clear();
+                state.path.push(roots.len());
+                if let Some(mut e) = self.read_node(&root, false, 0, &mut state)? {
+                    map_rects(&mut e, region, frame);
+                    roots.push(e);
+                }
             }
-            state.walk_deadline = uia::walk_deadline_after_build(query_opts.deadline, after_build);
-            state.path.clear();
-            state.path.push(roots.len());
-            if let Some(mut e) = self.read_node(&root, false, 0, &mut state)? {
-                map_rects(&mut e, region, frame);
-                roots.push(e);
+            let start = probe::memo_start_time();
+            let nodes = roots.iter().map(|e| uia::to_ax(e, &start)).collect();
+            superset = TreeRead {
+                nodes,
+                truncated: state.truncated,
+                timed_out: state.timed_out,
+            };
+            if save_live || !uia::is_navigating_browser(&roots, &superset) {
+                break;
             }
+            let now = Instant::now();
+            let deadline_allows = query_opts
+                .deadline
+                .is_none_or(|d| now + NAV_POLL_INTERVAL + NAV_BUILD_HEADROOM <= d);
+            if now >= nav_wait_until || !deadline_allows {
+                break;
+            }
+            std::thread::sleep(NAV_POLL_INTERVAL.min(nav_wait_until.saturating_duration_since(now)));
         }
-        let start = probe::memo_start_time();
-        let nodes = roots.iter().map(|e| uia::to_ax(e, &start)).collect();
-        let superset = TreeRead {
-            nodes,
-            truncated: state.truncated,
-            timed_out: state.timed_out,
-        };
         if save_live {
             self.last = roots;
             Ok(superset)
         } else {
             let result = uia::project_cached_tree(&superset, frame, query_opts, MAX_DEPTH);
-            if let Some((key, epoch, window_titles)) = cache_probe
+            if let Some((key, epoch, _initial_titles)) = cache_probe
                 && self.current_epoch() == epoch
+                && !uia::is_navigating_browser(&roots, &superset)
             {
+                let fresh_titles: Vec<(isize, String)> = ax_hwnds.iter().map(|&h| (h, probe::title(h))).collect();
                 let has_values = state.pending_values.is_empty();
                 self.tree_cache.insert(
                     key,
                     epoch,
-                    window_titles,
+                    fresh_titles,
                     superset,
                     has_values,
                     state.pending_values,

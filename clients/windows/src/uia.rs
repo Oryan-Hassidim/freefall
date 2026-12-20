@@ -61,6 +61,7 @@ pub fn semantic_role(aria_role: &str) -> Option<&'static str> {
         "table" | "grid" | "treegrid" => Some("table"),
         "list" | "listbox" => Some("list"),
         "search" => Some("search"),
+        "searchbox" => Some("searchfield"),
         _ => None,
     }
 }
@@ -362,6 +363,77 @@ impl TreeCacheKey {
     }
 }
 
+/// Window classes for Chromium/Edge/Firefox browsers whose web content lives
+/// inside a UIA `document` node. While navigating, these windows still expose
+/// browser toolbar/tab controls with no populated `document`, so they must not
+/// be cached as settled page trees.
+pub fn is_browser_window_class(class_name: &str) -> bool {
+    class_name.eq_ignore_ascii_case("Chrome_WidgetWin_1")
+        || class_name.eq_ignore_ascii_case("Chrome_WidgetWin_0")
+        || class_name.eq_ignore_ascii_case("MozillaWindowClass")
+}
+
+/// Whether `nodes` contains at least one non-chrome, non-secure `document` node.
+pub fn has_document(nodes: &[AxNode]) -> bool {
+    fn walk(n: &AxNode) -> bool {
+        if n.secure || n.chrome {
+            return false;
+        }
+        if n.role == "document" {
+            return true;
+        }
+        n.children.iter().any(walk)
+    }
+    nodes.iter().any(walk)
+}
+
+/// Whether `nodes` contains a non-secure `document` with at least one
+/// content-bearing descendant (not just empty wrapper groups).
+pub fn has_populated_document(nodes: &[AxNode]) -> bool {
+    fn has_doc_content(n: &AxNode) -> bool {
+        if n.secure || n.chrome {
+            return false;
+        }
+        if !matches!(n.role.as_str(), "window" | "document" | "group") {
+            return true;
+        }
+        n.children.iter().any(has_doc_content)
+    }
+    fn walk(n: &AxNode) -> bool {
+        if n.secure || n.chrome {
+            return false;
+        }
+        if n.role == "document" {
+            return n.children.iter().any(has_doc_content);
+        }
+        n.children.iter().any(walk)
+    }
+    nodes.iter().any(walk)
+}
+
+/// Whether `nodes` contains any open non-secure dialog.
+pub fn has_dialog(nodes: &[AxNode]) -> bool {
+    fn walk(n: &AxNode) -> bool {
+        if n.secure || n.chrome {
+            return false;
+        }
+        n.dialog || n.children.iter().any(walk)
+    }
+    nodes.iter().any(walk)
+}
+
+/// True when a browser (or embedded document host) appears mid-navigation:
+/// no open dialog, and either a browser top-level window or a `document` node
+/// is present without any populated `document` content yet.
+pub fn is_navigating_browser(roots: &[UiaElement], read: &TreeRead) -> bool {
+    if read.timed_out || has_dialog(&read.nodes) {
+        return false;
+    }
+    let expects_document =
+        roots.iter().any(|r| is_browser_window_class(&r.class_name)) || has_document(&read.nodes);
+    expects_document && !has_populated_document(&read.nodes)
+}
+
 /// Whether `nodes` contains at least one non-chrome, non-secure client node
 /// (not just window chrome). Keeping empty/chrome-only trees out of the cache
 /// preserves the session's lazy-tree retry for Chromium/Electron apps.
@@ -378,9 +450,12 @@ pub fn has_client_content(nodes: &[AxNode]) -> bool {
     nodes.iter().any(walk)
 }
 
-/// Only complete (non-timed-out) reads with real client content are cached.
+/// Only complete (non-timed-out) reads with real client content (and, when a
+/// `document` node is present, populated document content) are cached.
 pub fn is_cacheable(read: &TreeRead) -> bool {
-    !read.timed_out && has_client_content(&read.nodes)
+    !read.timed_out
+        && has_client_content(&read.nodes)
+        && (!has_document(&read.nodes) || has_populated_document(&read.nodes) || has_dialog(&read.nodes))
 }
 
 /// Mutable lookup into a tree by child-index path (`[root_idx, child_idx, ...]`).
@@ -422,7 +497,7 @@ fn clone_node(n: &AxNode, value: Option<String>, children: Vec<AxNode>) -> AxNod
 fn is_outline_atomic_control_role(role: &str) -> bool {
     matches!(
         role,
-        "button" | "checkbox" | "radio" | "tab" | "menuitem" | "slider" | "field" | "combobox"
+        "button" | "checkbox" | "radio" | "tab" | "menuitem" | "slider" | "field" | "searchfield" | "combobox"
     )
 }
 
@@ -439,6 +514,7 @@ fn is_offscreen_prunable_role(role: &str) -> bool {
             | "menuitem"
             | "slider"
             | "field"
+            | "searchfield"
             | "combobox"
     )
 }
@@ -798,6 +874,7 @@ fn to_ax_with_chrome(
     start_time: &dyn Fn(u32) -> Option<u64>,
     under_chrome: bool,
     caption_siblings: bool,
+    under_search: bool,
 ) -> AxNode {
     let container_chrome = under_chrome || is_chrome_container(e);
     // A caption Close button is chrome under a title-bar container or beside
@@ -817,7 +894,20 @@ fn to_ax_with_chrome(
             None | Some(expand_collapse_state::LEAF_NODE) => aria.expanded == Some(true),
             some => is_expanded(some),
         };
-    let effective_role = semantic_role(&e.aria_role).unwrap_or_else(|| role(e.control_type));
+    let base_role = semantic_role(&e.aria_role).unwrap_or_else(|| role(e.control_type));
+    // Report a search field by ARIA structure only (role="searchbox" or a
+    // non-password edit/combobox inside an ARIA "search" landmark), never by
+    // element name/label.
+    let effective_role = if !e.is_password
+        && under_search
+        && matches!(e.control_type, control::EDIT | control::COMBO_BOX)
+        && matches!(base_role, "field" | "combobox")
+    {
+        "searchfield"
+    } else {
+        base_role
+    };
+    let child_under_search = under_search || effective_role == "search";
     let heading_level = (!e.is_password && effective_role == "heading")
         .then_some(aria.level)
         .flatten();
@@ -852,7 +942,15 @@ fn to_ax_with_chrome(
         } else {
             e.children
                 .iter()
-                .map(|c| to_ax_with_chrome(c, start_time, container_chrome, child_caption_siblings))
+                .map(|c| {
+                    to_ax_with_chrome(
+                        c,
+                        start_time,
+                        container_chrome,
+                        child_caption_siblings,
+                        child_under_search,
+                    )
+                })
                 .collect()
         },
     }
@@ -862,7 +960,7 @@ fn to_ax_with_chrome(
 /// node carries the app instance it belongs to and the core can drop nodes
 /// of any other process.
 pub fn to_ax(e: &UiaElement, start_time: &dyn Fn(u32) -> Option<u64>) -> AxNode {
-    to_ax_with_chrome(e, start_time, false, false)
+    to_ax_with_chrome(e, start_time, false, false, false)
 }
 
 /// A BoundingRectangle (`[left, top, width, height]` in screen pixels) to
@@ -893,16 +991,20 @@ pub fn locate<'a>(
         el: &AxElement,
         start_time: &dyn Fn(u32) -> Option<u64>,
         target: TargetBinding,
+        under_search: bool,
     ) -> Option<&'a UiaElement> {
         if e.is_password || start_time(e.process_id) != Some(target.start_time) || e.process_id != target.pid {
             return None;
         }
-        let n = to_ax(
+        let n = to_ax_with_chrome(
             &UiaElement {
                 children: Vec::new(),
                 ..e.clone()
             },
             start_time,
+            false,
+            false,
+            under_search,
         );
         let close = |a: i64, b: i64| (a - b).abs() <= 1;
         if n.role == el.role
@@ -915,9 +1017,12 @@ pub fn locate<'a>(
         {
             return Some(e);
         }
-        e.children.iter().find_map(|c| walk(c, el, start_time, target))
+        let child_under_search = under_search || n.role == "search";
+        e.children
+            .iter()
+            .find_map(|c| walk(c, el, start_time, target, child_under_search))
     }
-    roots.iter().find_map(|r| walk(r, el, start_time, target))
+    roots.iter().find_map(|r| walk(r, el, start_time, target, false))
 }
 
 /// What the backend does through UI Automation for one action.
@@ -2227,5 +2332,201 @@ mod tests {
         assert!(!is_cacheable(&chrome_only_read));
         cache.insert(key.clone(), ep1, wins_v1.clone(), chrome_only_read, true, (), t0);
         assert!(cache.get_mut(&key, ep1, &wins_v1, t0 + Duration::from_millis(50)).is_none());
+    }
+
+    #[test]
+    fn navigating_browser_without_populated_document_is_detected_and_not_cached() {
+        let target = TargetBinding {
+            pid: 99,
+            start_time: 1234,
+        };
+        let toolbar_only_roots = vec![UiaElement {
+            control_type: control::WINDOW,
+            class_name: "Chrome_WidgetWin_1".into(),
+            name: "Albert Einstein - Wikipedia - Microsoft Edge".into(),
+            process_id: target.pid,
+            is_enabled: true,
+            children: vec![
+                UiaElement {
+                    control_type: control::BUTTON,
+                    name: "Back".into(),
+                    process_id: target.pid,
+                    is_enabled: true,
+                    ..Default::default()
+                },
+                UiaElement {
+                    control_type: control::EDIT,
+                    name: "Address and search bar".into(),
+                    process_id: target.pid,
+                    is_enabled: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }];
+        let start = |pid| (pid == target.pid).then_some(target.start_time);
+        let toolbar_only_read = TreeRead {
+            nodes: toolbar_only_roots.iter().map(|e| to_ax(e, &start)).collect(),
+            truncated: false,
+            timed_out: false,
+        };
+        assert!(
+            is_navigating_browser(&toolbar_only_roots, &toolbar_only_read),
+            "Chrome_WidgetWin_1 with toolbar controls but no document is mid-navigation"
+        );
+
+        let empty_doc_read = TreeRead {
+            nodes: vec![AxNode {
+                role: "window".into(),
+                title: Some("Albert Einstein - Wikipedia".into()),
+                owner: Some(target),
+                children: vec![AxNode {
+                    role: "document".into(),
+                    title: Some("Albert Einstein - Wikipedia".into()),
+                    owner: Some(target),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            truncated: false,
+            timed_out: false,
+        };
+        assert!(is_navigating_browser(&toolbar_only_roots, &empty_doc_read));
+        assert!(!is_cacheable(&empty_doc_read));
+
+        let loaded_read = TreeRead {
+            nodes: vec![AxNode {
+                role: "window".into(),
+                title: Some("Albert Einstein - Wikipedia".into()),
+                owner: Some(target),
+                children: vec![AxNode {
+                    role: "document".into(),
+                    title: Some("Albert Einstein - Wikipedia".into()),
+                    owner: Some(target),
+                    children: vec![AxNode {
+                        role: "heading".into(),
+                        title: Some("[h1] Albert Einstein".into()),
+                        owner: Some(target),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            truncated: false,
+            timed_out: false,
+        };
+        assert!(!is_navigating_browser(&toolbar_only_roots, &loaded_read));
+        assert!(is_cacheable(&loaded_read));
+
+        // Non-browser native app (no browser class, no document) is never flagged as navigating.
+        let native_roots = vec![UiaElement {
+            control_type: control::WINDOW,
+            class_name: "Notepad".into(),
+            name: "Untitled - Notepad".into(),
+            process_id: target.pid,
+            is_enabled: true,
+            ..Default::default()
+        }];
+        assert!(!is_navigating_browser(&native_roots, &toolbar_only_read));
+
+        // Browser showing an open modal dialog without a document is not treated as mid-navigation.
+        let mut dialog_read = toolbar_only_read.clone();
+        dialog_read.nodes[0].children.push(AxNode {
+            role: "window".into(),
+            title: Some("Print".into()),
+            dialog: true,
+            owner: Some(target),
+            ..Default::default()
+        });
+        assert!(!is_navigating_browser(&toolbar_only_roots, &dialog_read));
+    }
+
+    #[test]
+    fn searchfield_maps_from_aria_searchbox_or_search_landmark_never_label() {
+        let target = TargetBinding {
+            pid: 77,
+            start_time: 555,
+        };
+        let start = |pid| (pid == target.pid).then_some(target.start_time);
+        let root = UiaElement {
+            control_type: control::WINDOW,
+            name: "Wikipedia".into(),
+            process_id: target.pid,
+            is_enabled: true,
+            children: vec![
+                // Plain edit named "Search" outside a search landmark must stay "field" (never label-based).
+                UiaElement {
+                    handle: 1,
+                    control_type: control::EDIT,
+                    name: "Address and search bar".into(),
+                    process_id: target.pid,
+                    is_enabled: true,
+                    rect: [100, 40, 400, 30],
+                    ..Default::default()
+                },
+                // Explicit ARIA searchbox maps to "searchfield".
+                UiaElement {
+                    handle: 2,
+                    control_type: control::EDIT,
+                    aria_role: "searchbox".into(),
+                    name: "Find in page".into(),
+                    process_id: target.pid,
+                    is_enabled: true,
+                    rect: [100, 80, 200, 30],
+                    ..Default::default()
+                },
+                // Wikipedia-style edit/combobox inside an ARIA "search" landmark maps to "searchfield".
+                UiaElement {
+                    handle: 3,
+                    control_type: control::GROUP,
+                    aria_role: "search".into(),
+                    process_id: target.pid,
+                    is_enabled: true,
+                    rect: [400, 140, 400, 40],
+                    children: vec![
+                        UiaElement {
+                            handle: 4,
+                            control_type: control::EDIT,
+                            aria_role: "combobox".into(),
+                            name: "Search Wikipedia".into(),
+                            automation_id: "searchInput".into(),
+                            process_id: target.pid,
+                            is_enabled: true,
+                            rect: [420, 150, 300, 30],
+                            ..Default::default()
+                        },
+                        UiaElement {
+                            handle: 5,
+                            control_type: control::BUTTON,
+                            name: "Search".into(),
+                            process_id: target.pid,
+                            is_enabled: true,
+                            rect: [730, 150, 60, 30],
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let ax = to_ax(&root, &start);
+        assert_eq!(ax.children[0].role, "field");
+        assert_eq!(ax.children[1].role, "searchfield");
+        assert_eq!(ax.children[2].role, "search");
+        assert_eq!(ax.children[2].children[0].role, "searchfield");
+        assert_eq!(ax.children[2].children[1].role, "button");
+
+        let (table, _) = freefall_client_core::privacy::element_table(&[ax], target, [1280, 900]);
+        let wiki_search = table
+            .iter()
+            .find(|el| el.title.as_deref() == Some("Search Wikipedia"))
+            .expect("searchfield must appear in element_table");
+        assert_eq!(wiki_search.role, "searchfield");
+        let roots = [root];
+        let located = locate(&roots, wiki_search, &start, target).expect("locate must find searchfield");
+        assert_eq!(located.handle, 4);
     }
 }
