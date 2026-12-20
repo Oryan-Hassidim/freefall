@@ -175,6 +175,12 @@ def normalize_query_filter(raw: dict | None) -> dict:
         # cell without the planner remembering to add `all`. An explicit
         # only_interactive still wins.
         out["only_interactive"] = False
+    roles_out = out.get("roles") or []
+    non_interactive = {"heading","text","image","window","group","document","terminal","navigation","main","banner","contentinfo","complementary","region","form","table","list","search","cell","row","other"}
+    if roles_out and all(r in non_interactive for r in roles_out) and "only_interactive" not in raw:
+        out["only_interactive"] = False
+    if "heading" in roles_out and "only_visible" not in raw:
+        out["only_visible"] = False
     if out.get("outline") and "only_visible" not in raw:
         # Full-page outline: headings and landmarks below the fold are the
         # value, so do not viewport-limit outline by default.

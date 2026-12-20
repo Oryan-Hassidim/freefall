@@ -453,13 +453,13 @@ def parse_line(
         # visual tasks pass on the first try.
         if verb_word[0].isupper() and not rest.startswith(('"', "'")):
             return None  # "Screenshot shows ..." is prose, not a command.
-        m = re.fullmatch(r'"([^"]{3,120})"|' + r"'([^']{3,120})'", rest)
+        m = re.fullmatch(r'"([^"]{3,})"|' + r"'([^']{3,})'", rest)
         if not m:
             return bad(
                 'screenshot needs a short reason: screenshot "what visual fact '
                 'is missing from the element list"'
             )
-        return Command("screenshot", {"reason": (m.group(1) or m.group(2)).strip()}, raw, index)
+        return Command("screenshot", {"reason": (m.group(1) or m.group(2)).strip()[:120]}, raw, index)
 
     if verb == "query_ui":
         # query_ui [roles=button,field] [text="search"] [all] [max=N]

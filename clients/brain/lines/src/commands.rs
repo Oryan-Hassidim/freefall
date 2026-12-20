@@ -561,9 +561,9 @@ pub fn parse_line(
             .and_then(|r| r.strip_suffix('"'))
             .or_else(|| rest.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')));
         match reason {
-            Some(r) if (3..=120).contains(&r.chars().count()) && !r.contains(['"', '\'']) => {
+            Some(r) if r.chars().count() >= 3 && !r.contains(['"', '\'']) => {
                 let mut args = Map::new();
-                args.insert("reason".into(), json!(r.trim()));
+                args.insert("reason".into(), json!(r.trim().chars().take(120).collect::<String>()));
                 return Some(Parsed::Command(Command::new("screenshot", args, raw, index)));
             }
             _ => {
