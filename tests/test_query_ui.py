@@ -441,6 +441,9 @@ def test_query_prompt_explains_costs_and_tradeoff():
         "repeated queries in the same turn reuse the cached tree",
         "match count, elapsed time and whether it was truncated",
         "Tree findings are authoritative",
+        "Query by intent, not one role",
+        "act on the role returned",
+        "searchfield (click and type)",
         "never overwrite a correct tree answer with something read off an image",
         "better for canvas, images, games, custom-drawn UI, layout, colour or visual state",
     ):
@@ -544,7 +547,7 @@ def test_text_only_prompt_no_fresh_screenshot_promise():
         observation="query",
     )
     lines = ctx.splitlines()
-    assert "emit done now" in lines[-2]
+    assert "emit say with the answer, then done" in lines[-2]
     assert lines[-1].startswith("Turn 2 of 6")
 
 
@@ -559,3 +562,12 @@ def test_screenshot_long_reason_truncated_not_rejected():
     reason = "x" * 200
     cmd = parse_line(f'screenshot "{reason}"', width=1920, height=1080)
     assert cmd is not None and len(cmd.args["reason"]) == 120
+
+
+def test_findings_digest_truncates_long_values():
+    from freefall.brain.loop import _findings_digest
+
+    long_name = "x" * 100
+    groups = [({"text_contains": "x"}, {"elements": [{"role": "text", "name": long_name}]})]
+    digest = _findings_digest(groups, set())
+    assert any("..." in line and long_name not in line for line in digest)

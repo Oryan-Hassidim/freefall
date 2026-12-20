@@ -519,7 +519,9 @@ def _findings_digest(groups: list[tuple[dict, dict]], current_sigs: set[str]) ->
         )
         for el in elements:
             for v in (el.get("name"), el.get("value")):
-                if v and len(v) <= 60:
+                if v:
+                    if len(v) > 60:
+                        v = v[:57] + "..."
                     tagged = f"{el.get('role')}:{v}"
                     if tagged not in names:
                         names.append(tagged)
@@ -2478,6 +2480,11 @@ class Brain:
                 f"Zooms from the previous turn use pixel bounds (left, top, right, bottom). {zooms}."
             )
         cursor_px = self._cursor_px(frame)
+        carried_digest = (
+            []
+            if text_only
+            else _findings_digest(self._carried_query_groups, set())
+        )
         a = self.tasks.get(self.note_task_id) if self.note_task_id is not None else self.tasks.active()
         parts = dict(
             task=self.task,
@@ -2501,9 +2508,7 @@ class Brain:
                     {repr(sorted(f.items())) for f, _r in self._query_groups},
                 )
                 if text_only
-                else table.lines(self.space)
-                if table
-                else None
+                else (table.lines(self.space) if table else []) + carried_digest or None
             ),
             elements_truncated=bool(query_result.get("truncated")) if text_only else bool(table and table.truncated),
             observation="query" if text_only else "screenshot",
@@ -2515,7 +2520,7 @@ class Brain:
         # Query match names/values and query text are not logged either: the
         # logged context carries only the match count, and confirmed
         # query_ui lines have their text= redacted.
-        logged_parts = {**parts, "hints": [h for h in self.hints if h not in self.private_hints], "app_notes": None}
+        logged_parts = {**parts, "elements": (parts["elements"][: len(parts["elements"]) - len(carried_digest)] if carried_digest and parts["elements"] else parts["elements"]), "hints": [h for h in self.hints if h not in self.private_hints], "app_notes": None}
         if text_only:
             logged_parts["elements"] = [
                 query_header(res, "query outline" if filt.get("outline") else "query") + " [names not logged]"
@@ -3215,6 +3220,7 @@ class Brain:
                 early = asyncio.create_task(self._early_done())
             if self._turn_mutated:
                 self._carried_query_groups = []
+                self._query_history = {}
             self._turn_mutated = False
             self._inspected = self._showed = self._refused_turn = False
             self._turn_strokes = self._stroke_points = 0

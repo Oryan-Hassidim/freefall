@@ -220,12 +220,12 @@ How to answer:
 """
 
 QUERY_PROMPT = """
-Accessibility query (query_ui): the client walks the app's accessibility tree natively and filters it before sending, so most turns list only matching elements, with no screenshot and no image tokens. Exact roles, names and @X,Y centres; best for native apps, forms, controls, headings and text. Cold tree on a huge page can take ~1s or more while the tree is built (cold); repeated queries in the same turn reuse the cached tree (tens of ms). Headers show match count, elapsed time and whether it was truncated. Tree findings are authoritative: exact text from the app, more reliable than reading a screenshot. If matches answer the task, say then done. Request a screenshot only when the tree cannot answer (visual fact, canvas, sparse/truncated results); never overwrite a correct tree answer with something read off an image.
+Accessibility query (query_ui): the client walks the app's accessibility tree natively and filters it before sending, so most turns list only matching elements, with no screenshot and no image tokens. Exact roles, names and @X,Y centres; best for native apps, forms, controls, headings and text. Cold tree on a huge page can take ~1s or more while the tree is built (cold); repeated queries in the same turn reuse the cached tree (tens of ms). Headers show match count, elapsed time and whether it was truncated. Tree findings are authoritative: exact text from the app, more reliable than reading a screenshot. If matches answer the task, emit say with the answer, then done. Request a screenshot only when the tree cannot answer (visual fact, canvas, sparse/truncated results); never overwrite a correct tree answer with something read off an image.
 query_ui roles=button,field text="search"  (roles/text optional; all=non-interactive too; max=N caps)
 query_ui outline  (semantic skeleton; heading depth indent shows level, first-level sections are least indented headings after title, not the first rows of a flat roles=heading list; including below the fold: landmarks, headings, named sections; start here on a large page, then drill in; if truncated/nearly empty do not repeat it)
 query_ui within="Contents" roles=link  (inside a named outline section; do not invent names)
 Roles: button checkbox radio link tab field textarea searchfield combobox cell row text heading navigation main region form table list document window group. Aliases searchbox/textbox/input/togglebutton work.
-Up to 3 query_ui lines per reply, results together: after navigation, batch every read the task needs (e.g. outline plus text="...") in one reply instead of one query per turn. Do not stack redundant queries when one covers the need. Default list is interactive only; for reading content use text="..." (also non-interactive) or text="a|b|c" multi-term in one walk. Never bare query_ui all on a large page. Narrow/responsive layouts collapse search into a Search button/icon: if no searchfield, query text="Search" and click that button to expand it, then query again.
+Up to 3 query_ui lines per reply, results together: after navigation, batch every read the task needs (e.g. outline plus text="...") in one reply instead of one query per turn. Do not stack redundant queries when one covers the need. Default list is interactive only; for reading content use text="..." (also non-interactive) or text="a|b|c" multi-term in one walk. Never bare query_ui all on a large page. Query by intent, not one role: text="Search" may return a searchfield (click and type) or a collapsed button (click to expand, then query again); act on the role returned.
 screenshot "what is missing"  (reason required; better for canvas, images, games, custom-drawn UI, layout, colour or visual state, or sparse/truncated queries)
 On query turns #N is only a list number: click X Y (the @X,Y centre). On screenshot turns press/type/focus #N work.
 """
@@ -345,6 +345,11 @@ def system_prompt(
             "You will get a fresh accessibility query result showing the outcome; "
             "no screenshot is sent unless you ask for one with a reason.",
         )
+    elif query_ui:
+        prompt = prompt.replace(
+            "You will get a fresh screenshot showing the result.",
+            "You will get a fresh observation (query result or screenshot) showing the result.",
+        )
     q = (QUERY_PROMPT + (RECIPE_PROMPT if recipe else "") + (text_only_note(space) if text_only else "")) if query_ui else ""
     return prompt + el + q + (POINT_PROMPT if pointer else "") + seen + _language_hint(language)
 
@@ -432,7 +437,7 @@ def build_context(
     if observation == "query":
         lines.append(
             "Trust the query findings above: exact tree text outranks image reading. "
-            "If they already answer the task, emit done now; screenshot only for "
+            "If they already answer the task, emit say with the answer, then done; screenshot only for "
             "a visual fact the tree cannot answer."
         )
     lines.append(f"Turn {turn} of {max_turns}. Reply with command lines only.")
