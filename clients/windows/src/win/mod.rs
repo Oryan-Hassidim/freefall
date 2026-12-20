@@ -46,10 +46,11 @@ pub fn find_target(name: &str) -> Result<TargetBinding, String> {
 /// Capture, UI Automation, input and the process probe. `target` is the
 /// bound instance in Private mode; None for full screen.
 pub fn backends(target: Option<TargetBinding>, background: bool) -> Result<Backends, String> {
+    let invalidation = crate::uia::InvalidationCounter::new();
     Ok(Backends {
         capture: Box::new(capture::WinCapture::new(target)?),
-        ax: Box::new(ax::WinAx::new(background)?),
-        input: Box::new(input::WinInput::default()),
+        ax: Box::new(ax::WinAx::with_invalidation(background, invalidation.clone())?),
+        input: Box::new(input::WinInput::with_invalidation(invalidation)),
         probe: Box::new(probe::WinProbe),
     })
 }

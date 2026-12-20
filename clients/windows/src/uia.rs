@@ -3,9 +3,11 @@
 //! a cache request scoped to the target's top-level windows) and hands them
 //! here, so the mapping and the privacy rules are tested on any OS.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::AxAction;
+use freefall_client_core::backend::{AxAction, TreeOptions, TreeRead};
 use freefall_client_core::privacy::{AxNode, TargetBinding};
 use freefall_client_core::protocol::AxElement;
 
@@ -165,16 +167,17 @@ pub fn is_expanded(state: Option<i32>) -> bool {
     )
 }
 
-/// ARIA control states parsed from UIA's `AriaProperties` property (`30102`).
+/// ARIA control states and heading level parsed from UIA's `AriaProperties` property (`30102`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AriaStates {
     pub checked: Option<bool>,
     pub selected: Option<bool>,
     pub expanded: Option<bool>,
+    pub level: Option<u8>,
 }
 
 /// Parse semicolon-delimited UIA `AriaProperties` (`key=value`, `\;` escaped)
-/// for `checked`, `selected`, and `expanded` state fallbacks on ARIA div controls.
+/// for `checked`, `selected`, `expanded` state fallbacks and `level` on headings.
 pub fn parse_aria_properties(props: &str) -> AriaStates {
     let mut out = AriaStates::default();
     if props.trim().is_empty() {
@@ -192,6 +195,7 @@ pub fn parse_aria_properties(props: &str) -> AriaStates {
             "checked" => out.checked = Some(truthy),
             "selected" => out.selected = Some(truthy),
             "expanded" => out.expanded = Some(truthy),
+            "level" => out.level = val.parse::<u8>().ok().filter(|&n| n >= 1),
             _ => {}
         }
     };
@@ -213,6 +217,34 @@ pub fn parse_aria_properties(props: &str) -> AriaStates {
         handle(&props[start..]);
     }
     out
+}
+
+/// UIA ToggleState enum values (`UIA_ToggleToggleStatePropertyId`).
+pub mod toggle_state {
+    pub const OFF: i32 = 0;
+    pub const ON: i32 = 1;
+    pub const INDETERMINATE: i32 = 2;
+}
+
+/// UIA ExpandCollapseState enum values (`UIA_ExpandCollapseExpandCollapseStatePropertyId`).
+pub mod expand_collapse_state {
+    pub const COLLAPSED: i32 = 0;
+    pub const EXPANDED: i32 = 1;
+    pub const PARTIALLY_EXPANDED: i32 = 2;
+    pub const LEAF_NODE: i32 = 3;
+}
+
+/// Whether a cached UIA ToggleState maps to the `checked` query state.
+pub fn is_checked(state: Option<i32>) -> bool {
+    state == Some(toggle_state::ON)
+}
+
+/// Whether a cached UIA ExpandCollapseState maps to the `expanded` query state.
+pub fn is_expanded(state: Option<i32>) -> bool {
+    matches!(
+        state,
+        Some(expand_collapse_state::EXPANDED | expand_collapse_state::PARTIALLY_EXPANDED)
+    )
 }
 
 /// The window class of a classic Win32 dialog box (MessageBox, the common
@@ -295,6 +327,192 @@ pub struct UiaElement {
 
 fn non_empty(s: &str) -> Option<String> {
     (!s.trim().is_empty()).then(|| s.to_string())
+}
+
+/// Format a heading's display title with its ARIA level (`[h2] Title`) so
+/// heading hierarchy appears in `query_ui outline` and filtered results while
+/// keeping the protocol role `"heading"`.
+pub fn heading_title(name: &str, level: Option<u8>) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match level {
+        Some(n) if n >= 1 => Some(format!("[h{n}] {trimmed}")),
+        _ => Some(name.to_string()),
+    }
+}
+
+/// Short-lived per-turn UIA tree cache TTL: repeated `query_ui` calls within
+/// one turn reuse the materialized tree instead of calling `BuildCache` again.
+pub const TREE_CACHE_TTL: Duration = Duration::from_secs(2);
+const MAX_TREE_CACHE_ENTRIES: usize = 4;
+
+/// Shared monotonic invalidation counter bumped by Windows input and UIA
+/// actions so `WinAx` drops any cached tree as soon as the app is acted on.
+#[derive(Debug, Clone, Default)]
+pub struct InvalidationCounter(Arc<AtomicU64>);
+
+impl InvalidationCounter {
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicU64::new(0)))
+    }
+
+    pub fn bump(&self) {
+        self.0.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn load(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+fn f64_key(v: f64) -> u64 {
+    if v == 0.0 { 0.0f64.to_bits() } else { v.to_bits() }
+}
+
+/// Cache key for a filtered `WinAx` tree read: target, capture mapping, and
+/// only the `TreeOptions` flags that change what `read_node` materializes
+/// (never the per-call `deadline`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TreeCacheKey {
+    pub target: TargetBinding,
+    pub region_bits: [u64; 4],
+    pub frame: [u32; 2],
+    pub read_values: bool,
+    pub max_depth: usize,
+    pub outline: bool,
+    pub only_visible: bool,
+}
+
+impl TreeCacheKey {
+    pub fn new(
+        target: TargetBinding,
+        region: [f64; 4],
+        frame: [u32; 2],
+        opts: TreeOptions,
+        max_depth_cap: usize,
+    ) -> Self {
+        TreeCacheKey {
+            target,
+            region_bits: region.map(f64_key),
+            frame,
+            read_values: opts.read_values,
+            max_depth: if opts.outline {
+                max_depth_cap
+            } else {
+                opts.max_depth.min(max_depth_cap)
+            },
+            outline: opts.outline,
+            only_visible: !opts.outline && opts.only_visible,
+        }
+    }
+}
+
+/// Whether `nodes` contains at least one non-chrome, non-secure client node
+/// (not just window chrome). Keeping empty/chrome-only trees out of the cache
+/// preserves the session's lazy-tree retry for Chromium/Electron apps.
+pub fn has_client_content(nodes: &[AxNode]) -> bool {
+    fn walk(n: &AxNode) -> bool {
+        if n.secure || n.chrome {
+            return false;
+        }
+        if n.role != "window" {
+            return true;
+        }
+        n.children.iter().any(walk)
+    }
+    nodes.iter().any(walk)
+}
+
+/// Only complete (non-timed-out) reads with real client content are cached.
+pub fn is_cacheable(read: &TreeRead) -> bool {
+    !read.timed_out && has_client_content(&read.nodes)
+}
+
+struct CachedTree {
+    key: TreeCacheKey,
+    read: TreeRead,
+    stored_at: Instant,
+}
+
+/// Short-lived, epoch- and window-title-guarded cache of materialized `TreeRead`
+/// values for filtered `query_ui` reads (`save_live == false` only).
+pub struct TreeCache {
+    ttl: Duration,
+    epoch: (u64, u64),
+    windows: Vec<(isize, String)>,
+    entries: Vec<CachedTree>,
+}
+
+impl Default for TreeCache {
+    fn default() -> Self {
+        Self::new(TREE_CACHE_TTL)
+    }
+}
+
+impl TreeCache {
+    pub fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            epoch: (0, 0),
+            windows: Vec::new(),
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        let ttl = self.ttl;
+        self.entries
+            .retain(|e| now.checked_duration_since(e.stored_at).is_some_and(|age| age <= ttl));
+    }
+
+    pub fn get(
+        &mut self,
+        key: &TreeCacheKey,
+        epoch: (u64, u64),
+        windows: &[(isize, String)],
+        now: Instant,
+    ) -> Option<TreeRead> {
+        if self.epoch != epoch || self.windows != windows {
+            self.entries.clear();
+            return None;
+        }
+        self.prune_expired(now);
+        self.entries.iter().find(|e| &e.key == key).map(|e| e.read.clone())
+    }
+
+    pub fn insert(
+        &mut self,
+        key: TreeCacheKey,
+        epoch: (u64, u64),
+        windows: Vec<(isize, String)>,
+        read: TreeRead,
+        now: Instant,
+    ) {
+        if !is_cacheable(&read) {
+            return;
+        }
+        if self.epoch != epoch || self.windows != windows {
+            self.entries.clear();
+            self.epoch = epoch;
+            self.windows = windows;
+        }
+        self.prune_expired(now);
+        self.entries.retain(|e| e.key != key);
+        if self.entries.len() >= MAX_TREE_CACHE_ENTRIES {
+            self.entries.remove(0);
+        }
+        self.entries.push(CachedTree {
+            key,
+            read,
+            stored_at: now,
+        });
+    }
 }
 
 /// Minimum post-BuildCache walk allowance so a slow synchronous BuildCache
@@ -442,20 +660,34 @@ fn to_ax_with_chrome(
             None | Some(expand_collapse_state::LEAF_NODE) => aria.expanded == Some(true),
             some => is_expanded(some),
         };
+    let effective_role = semantic_role(&e.aria_role).unwrap_or_else(|| role(e.control_type));
+    let heading_level = (!e.is_password && effective_role == "heading")
+        .then_some(aria.level)
+        .flatten();
+    let raw_title = non_empty(&e.name);
+    let title = match (&raw_title, heading_level) {
+        (Some(_), Some(_)) => heading_title(&e.name, heading_level),
+        _ => raw_title.clone(),
+    };
+    let label = non_empty(&e.help_text).or_else(|| heading_level.and(raw_title));
     AxNode {
-        role: semantic_role(&e.aria_role)
-            .unwrap_or_else(|| role(e.control_type))
-            .to_string(),
-        title: non_empty(&e.name),
-        label: non_empty(&e.help_text),
+        role: effective_role.to_string(),
+        title,
+        label,
         placeholder: None,
         id: non_empty(&e.automation_id),
         value: if e.is_password { None } else { e.value.clone() },
         enabled: e.is_enabled,
         focused: !e.is_password && e.has_keyboard_focus,
+<<<<<<< HEAD
+        selected: !e.is_password && e.is_selected,
+        checked: !e.is_password && is_checked(e.toggle_state),
+        expanded: !e.is_password && is_expanded(e.expand_collapse_state),
+=======
         selected,
         checked,
         expanded,
+>>>>>>> 2af5e83112f1fa51cd30442abc3a75f30482facd
         secure: e.is_password,
         owner: start_time(e.process_id).map(|start_time| TargetBinding {
             pid: e.process_id,
@@ -1235,6 +1467,8 @@ mod tests {
             "password field is never listed"
         );
     }
+<<<<<<< HEAD
+=======
 
     #[test]
     fn parses_aria_properties_and_falls_back_for_div_aria_controls() {
@@ -1251,6 +1485,7 @@ mod tests {
                 checked: Some(true),
                 selected: Some(true),
                 expanded: Some(true),
+                level: None,
             }
         );
         assert_eq!(
@@ -1259,6 +1494,7 @@ mod tests {
                 checked: Some(false),
                 selected: Some(false),
                 expanded: Some(false),
+                level: None,
             }
         );
         assert_eq!(
@@ -1267,6 +1503,7 @@ mod tests {
                 checked: Some(true),
                 selected: Some(false),
                 expanded: Some(true),
+                level: None,
             }
         );
         assert_eq!(
@@ -1275,6 +1512,7 @@ mod tests {
                 checked: None,
                 selected: Some(true),
                 expanded: None,
+                level: None,
             }
         );
 
@@ -1368,4 +1606,384 @@ mod tests {
         assert_eq!(states_of("Native Off"), ["enabled", "visible"]);
         assert_eq!(states_of("Native Collapsed"), ["enabled", "visible"]);
     }
+
+    #[test]
+    fn parses_aria_heading_levels_and_preserves_role_and_exact_matching() {
+        use freefall_client_core::protocol::AxQuery;
+        use freefall_client_core::query::run_query;
+
+        assert_eq!(parse_aria_properties("level=1").level, Some(1));
+        assert_eq!(parse_aria_properties("level=2;posinset=1;setsize=4").level, Some(2));
+        assert_eq!(
+            parse_aria_properties(" aria-level = 3 ; expanded = true ").level,
+            Some(3)
+        );
+        assert_eq!(parse_aria_properties("LEVEL=6").level, Some(6));
+        assert_eq!(parse_aria_properties("level=0").level, None);
+        assert_eq!(parse_aria_properties("level=-2").level, None);
+        assert_eq!(parse_aria_properties("level=abc").level, None);
+        assert_eq!(parse_aria_properties(r"roledescription=foo\;level=2").level, None);
+
+        let me = TargetBinding {
+            pid: 10,
+            start_time: 99,
+        };
+        let start = |pid: u32| (pid == 10).then_some(99);
+        let heading = |name: &str, y: i64, aria_properties: &str| UiaElement {
+            control_type: control::TEXT,
+            name: name.into(),
+            aria_role: "heading".into(),
+            aria_properties: aria_properties.into(),
+            is_enabled: true,
+            process_id: 10,
+            rect: [20, y, 400, 32],
+            ..Default::default()
+        };
+
+        let mut with_help = heading("References", 220, "level=2");
+        with_help.help_text = "Jump to citations".into();
+
+        let empty_heading = heading("   ", 260, "level=2");
+
+        let tree_row = UiaElement {
+            control_type: control::LIST_ITEM,
+            name: "Folder A".into(),
+            aria_properties: "level=2;selected=true".into(),
+            is_enabled: true,
+            process_id: 10,
+            rect: [20, 300, 200, 24],
+            ..Default::default()
+        };
+
+        let mut pw_heading = heading("Secret", 340, "level=1");
+        pw_heading.is_password = true;
+
+        let mut doc = UiaElement {
+            control_type: control::DOCUMENT,
+            name: "Albert Einstein".into(),
+            is_enabled: true,
+            process_id: 10,
+            rect: [0, 0, 800, 600],
+            children: vec![
+                heading("Albert Einstein", 20, "level=1"),
+                heading("Life and career", 80, "level=2"),
+                heading("Life and career overview", 120, "level=3"),
+                heading("Plain heading", 170, ""),
+                with_help,
+                empty_heading,
+                tree_row,
+                pw_heading,
+            ],
+            ..Default::default()
+        };
+        let window = UiaElement {
+            control_type: control::WINDOW,
+            name: "Article".into(),
+            is_enabled: true,
+            process_id: 10,
+            rect: [0, 0, 800, 600],
+            children: vec![std::mem::take(&mut doc)],
+            ..Default::default()
+        };
+
+        let ax_root = to_ax(&window, &start);
+        let doc_node = &ax_root.children[0];
+        // Heading role stays "heading" for core/brain protocol compatibility.
+        assert_eq!(doc_node.children[0].role, "heading");
+        assert_eq!(doc_node.children[0].title.as_deref(), Some("[h1] Albert Einstein"));
+        assert_eq!(doc_node.children[0].label.as_deref(), Some("Albert Einstein"));
+        assert_eq!(doc_node.children[1].title.as_deref(), Some("[h2] Life and career"));
+        assert_eq!(doc_node.children[3].title.as_deref(), Some("Plain heading"));
+        assert_eq!(doc_node.children[3].label, None);
+        // Existing HelpText is preserved rather than overwritten.
+        assert_eq!(doc_node.children[4].title.as_deref(), Some("[h2] References"));
+        assert_eq!(doc_node.children[4].label.as_deref(), Some("Jump to citations"));
+        // Unnamed headings do not invent a fake title.
+        assert_eq!(doc_node.children[5].title, None);
+        // Non-heading elements with aria-level do not get an [hN] prefix.
+        assert_eq!(doc_node.children[6].role, "row");
+        assert_eq!(doc_node.children[6].title.as_deref(), Some("Folder A"));
+        assert!(doc_node.children[6].selected);
+        // Password fields never expose heading level.
+        assert_eq!(doc_node.children[7].title.as_deref(), Some("Secret"));
+
+        // Outline query exposes heading levels and counts headings in summary.
+        let outline_q = AxQuery {
+            query_id: "o".into(),
+            app: None,
+            app_name: None,
+            roles: None,
+            text_contains: None,
+            text_contains_any: None,
+            outline: Some(true),
+            within: None,
+            only_visible: Some(false),
+            only_interactive: Some(false),
+            max_depth: Some(12),
+            max_results: Some(40),
+            timeout_ms: Some(400),
+        };
+        let outline = run_query(
+            std::slice::from_ref(&ax_root),
+            me,
+            [800, 600],
+            &outline_q,
+            Instant::now() + Duration::from_secs(5),
+        );
+        let doc_match = outline.matches.iter().find(|m| m.role == "document").unwrap();
+        assert!(
+            doc_match.summary.as_deref().unwrap_or("").contains("6 headings"),
+            "unexpected summary: {:?}",
+            doc_match.summary
+        );
+        let heading_names: Vec<&str> = outline
+            .matches
+            .iter()
+            .filter(|m| m.role == "heading")
+            .filter_map(|m| m.name.as_deref())
+            .collect();
+        assert_eq!(
+            heading_names,
+            [
+                "[h1] Albert Einstein",
+                "[h2] Life and career",
+                "[h3] Life and career overview",
+                "Plain heading",
+                "[h2] References",
+            ]
+        );
+
+        // Role + exact text search still matches unprefixed heading name first.
+        let exact_q = AxQuery {
+            query_id: "h".into(),
+            app: None,
+            app_name: None,
+            roles: Some(vec!["heading".into()]),
+            text_contains: Some("Life and career".into()),
+            text_contains_any: None,
+            outline: None,
+            within: None,
+            only_visible: Some(true),
+            only_interactive: Some(false),
+            max_depth: Some(12),
+            max_results: Some(1),
+            timeout_ms: Some(400),
+        };
+        let exact = run_query(
+            &[ax_root],
+            me,
+            [800, 600],
+            &exact_q,
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert_eq!(exact.matches.len(), 1);
+        assert_eq!(exact.matches[0].name.as_deref(), Some("[h2] Life and career"));
+        assert_eq!(exact.matches[0].label.as_deref(), Some("Life and career"));
+    }
+
+    #[test]
+    fn tree_cache_reuses_within_ttl_and_invalidates_on_epoch_title_and_key() {
+        let target = TargetBinding {
+            pid: 10,
+            start_time: 99,
+        };
+        let other_target = TargetBinding {
+            pid: 10,
+            start_time: 100,
+        };
+        let region = [0.0, 0.0, 1280.0, 800.0];
+        let frame = [1280, 800];
+        let t0 = Instant::now();
+
+        let opts = TreeOptions {
+            read_values: false,
+            max_depth: 25,
+            deadline: Some(t0 + Duration::from_secs(1)),
+            outline: false,
+            only_visible: true,
+        };
+        let opts_other_deadline = TreeOptions {
+            deadline: Some(t0 + Duration::from_secs(4)),
+            ..opts
+        };
+        let key = TreeCacheKey::new(target, region, frame, opts, 40);
+        assert_eq!(
+            key,
+            TreeCacheKey::new(target, region, frame, opts_other_deadline, 40),
+            "per-call deadline must not split cache keys"
+        );
+        // Key differs on target, region, frame, and every option-relevant flag.
+        assert_ne!(key, TreeCacheKey::new(other_target, region, frame, opts, 40));
+        assert_ne!(
+            key,
+            TreeCacheKey::new(target, [10.0, 0.0, 1280.0, 800.0], frame, opts, 40)
+        );
+        assert_ne!(key, TreeCacheKey::new(target, region, [640, 400], opts, 40));
+        assert_ne!(
+            key,
+            TreeCacheKey::new(
+                target,
+                region,
+                frame,
+                TreeOptions {
+                    read_values: true,
+                    ..opts
+                },
+                40
+            )
+        );
+        assert_ne!(
+            key,
+            TreeCacheKey::new(target, region, frame, TreeOptions { max_depth: 13, ..opts }, 40)
+        );
+        assert_ne!(
+            key,
+            TreeCacheKey::new(
+                target,
+                region,
+                frame,
+                TreeOptions {
+                    only_visible: false,
+                    ..opts
+                },
+                40
+            )
+        );
+        let outline_key_a = TreeCacheKey::new(
+            target,
+            region,
+            frame,
+            TreeOptions {
+                outline: true,
+                only_visible: true,
+                max_depth: 10,
+                ..opts
+            },
+            40,
+        );
+        let outline_key_b = TreeCacheKey::new(
+            target,
+            region,
+            frame,
+            TreeOptions {
+                outline: true,
+                only_visible: false,
+                max_depth: 25,
+                ..opts
+            },
+            40,
+        );
+        assert_eq!(
+            outline_key_a, outline_key_b,
+            "outline ignores only_visible and walks to max_depth_cap"
+        );
+        assert_ne!(key, outline_key_a);
+
+        let content_read = TreeRead {
+            nodes: vec![AxNode {
+                role: "window".into(),
+                title: Some("App".into()),
+                owner: Some(target),
+                children: vec![AxNode {
+                    role: "button".into(),
+                    title: Some("Save".into()),
+                    owner: Some(target),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            truncated: false,
+            timed_out: false,
+        };
+        let wins_v1 = vec![(100isize, "App - Page 1".to_string())];
+        let wins_v2 = vec![(100isize, "App - Page 2".to_string())];
+
+        let mut cache = TreeCache::default();
+        let counter = InvalidationCounter::new();
+        let ep0 = (counter.load(), 0);
+
+        cache.insert(key.clone(), ep0, wins_v1.clone(), content_read.clone(), t0);
+        // Hit within 2s TTL.
+        assert_eq!(
+            cache.get(&key, ep0, &wins_v1, t0 + Duration::from_millis(1500)),
+            Some(content_read.clone())
+        );
+        // Different option key can coexist in the same turn.
+        let outline_read = TreeRead {
+            truncated: true,
+            ..content_read.clone()
+        };
+        cache.insert(
+            outline_key_a.clone(),
+            ep0,
+            wins_v1.clone(),
+            outline_read.clone(),
+            t0 + Duration::from_millis(100),
+        );
+        assert_eq!(
+            cache.get(&key, ep0, &wins_v1, t0 + Duration::from_millis(500)),
+            Some(content_read.clone())
+        );
+        assert_eq!(
+            cache.get(&outline_key_a, ep0, &wins_v1, t0 + Duration::from_millis(500)),
+            Some(outline_read.clone())
+        );
+        // Miss once TTL (> 2s) expires.
+        assert_eq!(
+            cache.get(&key, ep0, &wins_v1, t0 + TREE_CACHE_TTL + Duration::from_millis(1)),
+            None
+        );
+
+        // Invalidate on window title change.
+        cache.insert(key.clone(), ep0, wins_v1.clone(), content_read.clone(), t0);
+        assert_eq!(cache.get(&key, ep0, &wins_v2, t0 + Duration::from_millis(50)), None);
+        assert_eq!(
+            cache.get(&key, ep0, &wins_v1, t0 + Duration::from_millis(60)),
+            None,
+            "mismatch clears stale entries"
+        );
+
+        // Invalidate on input/action counter bump.
+        cache.insert(key.clone(), ep0, wins_v1.clone(), content_read.clone(), t0);
+        counter.bump();
+        let ep1 = (counter.load(), 0);
+        assert_eq!(cache.get(&key, ep1, &wins_v1, t0 + Duration::from_millis(50)), None);
+
+        // Invalidate on user input count change.
+        cache.insert(key.clone(), ep1, wins_v1.clone(), content_read.clone(), t0);
+        assert_eq!(
+            cache.get(&key, (ep1.0, 1), &wins_v1, t0 + Duration::from_millis(50)),
+            None
+        );
+
+        // Timed-out, empty, and chrome-only reads are never cached (preserves lazy retry).
+        let timed_out_read = TreeRead {
+            timed_out: true,
+            ..content_read.clone()
+        };
+        assert!(!is_cacheable(&timed_out_read));
+        let empty_read = TreeRead::default();
+        assert!(!is_cacheable(&empty_read));
+        let chrome_only_read = TreeRead {
+            nodes: vec![AxNode {
+                role: "window".into(),
+                title: Some("Browser".into()),
+                owner: Some(target),
+                children: vec![AxNode {
+                    role: "button".into(),
+                    title: Some("Close".into()),
+                    chrome: true,
+                    owner: Some(target),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            truncated: false,
+            timed_out: false,
+        };
+        assert!(!is_cacheable(&chrome_only_read));
+        cache.insert(key.clone(), ep1, wins_v1.clone(), chrome_only_read, t0);
+        assert_eq!(cache.get(&key, ep1, &wins_v1, t0 + Duration::from_millis(50)), None);
+    }
+>>>>>>> 2af5e83112f1fa51cd30442abc3a75f30482facd
 }

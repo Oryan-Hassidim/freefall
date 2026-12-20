@@ -26,6 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::{monitor, probe};
 use crate::background::{self, Msg};
 use crate::keys::{self, EXTRA_INFO, Record};
+use crate::uia::InvalidationCounter;
 use crate::winlist;
 
 /// Holds what the agent holds down in drive mode, so the modifier guard
@@ -35,6 +36,17 @@ pub struct WinInput {
     held: Held,
     /// The layout the keys in `held` went down with (public #1561).
     held_layout: keys::HeldLayout<HKL>,
+    /// Shared counter bumped whenever input is posted so `WinAx` drops cached trees.
+    invalidation: InvalidationCounter,
+}
+
+impl WinInput {
+    pub fn with_invalidation(invalidation: InvalidationCounter) -> Self {
+        Self {
+            invalidation,
+            ..Default::default()
+        }
+    }
 }
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
@@ -287,8 +299,16 @@ impl Input for WinInput {
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String> {
         match mode {
-            Mode::Background => background(events, target.ok_or("no_target_app")?),
-            Mode::Drive => self.drive(events, target),
+            Mode::Background => {
+                let res = background(events, target.ok_or("no_target_app")?);
+                self.invalidation.bump();
+                res
+            }
+            Mode::Drive => {
+                let res = self.drive(events, target);
+                self.invalidation.bump();
+                res
+            }
             Mode::DryRun | Mode::Guide => Err("bad_command: nothing is posted in this mode".into()),
         }
     }
@@ -319,6 +339,7 @@ impl WinInput {
         let records = records_for(&self.held, screen, &layout_fn(layout));
         // Forget them either way: retrying a blocked release would only repeat.
         self.held.clear();
+        self.invalidation.bump();
         if send(&records) < records.len() {
             return Err(format!("input: Windows blocked releasing {}", names.join(", ")));
         }
