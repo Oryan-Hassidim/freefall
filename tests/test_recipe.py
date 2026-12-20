@@ -299,6 +299,11 @@ class FakeSink:
                 tree.select_all = True
             elif "delete" in keys and tree.focused is not None and tree.select_all:
                 tree.focused["value"] = ""
+            elif "delete" in keys and tree.focused is not None and not tree.select_all:
+                # Brain key naming: "delete" is backspace (macOS naming).
+                tree.focused["value"] = tree.focused.get("value", "")[:-1]
+            elif "backspace" in keys and tree.focused is not None:
+                tree.focused["value"] = tree.focused.get("value", "")[:-1]
             elif "escape" in keys:
                 tree.popup_open = False
                 tree.find("combobox", "Country")["states"] = ["enabled"]
@@ -405,3 +410,17 @@ def test_brain_rejects_program_and_unclosed_recipe(monkeypatch):
     assert "checked" not in tree.find("checkbox", "Newsletter")["states"]
     assert "no variables" in provider.calls[1]["messages"][1].content
     assert "not closed with end" in provider.calls[2]["messages"][1].content
+
+
+def test_brain_set_replaces_prefilled_value_exactly(monkeypatch):
+    tree = FakeTree()
+    tree.find("field", "Name")["value"] = "old@example.com"
+    script = [
+        'recipe\nawait set(field("Name"), "dana@example.com");\nend\n',
+        'done "replaced"\n',
+    ]
+    brain, provider = make_brain(script, tree, monkeypatch)
+    out = asyncio.run(brain.run("replace the email"))
+    assert out.status == "done"
+    assert tree.find("field", "Name")["value"] == "dana@example.com"
+    assert "value verified exact" in provider.calls[1]["messages"][1].content

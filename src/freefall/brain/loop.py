@@ -2000,21 +2000,42 @@ class Brain:
                 return None, f"already {'checked' if want else 'unchecked'}, no click"
             return await self._recipe_click(el, timing, frame, label), ""
         if verb == "set":
-            if why := await self._recipe_click(el, timing, frame, label):
-                return why, ""
-            # Background mode on Windows rejects modifier shortcuts, so
-            # only clear when there is a value, and clear with plain keys.
-            existing = el.get("value") or ""
-            if existing:
-                if why := await self._recipe_press_key("end", timing, frame, label):
+            # Replace, never append: clear, type, then verify the exact
+            # value and retry once clearing by the actual length. The
+            # reported value can be truncated or stale, so clearing by
+            # its length alone once appended to a prefilled email field.
+            for attempt in range(2):
+                if why := await self._recipe_click(el, timing, frame, label):
                     return why, ""
-                for _ in range(min(len(existing) + 5, 500)):
-                    if why := await self._recipe_press_key("backspace", timing, frame, label):
+                existing = el.get("value") or ""
+                if existing:
+                    if why := await self._recipe_press_key("end", timing, frame, label):
                         return why, ""
-            if step.text:
-                sub = Command("type", {"text": step.text}, f"type {quote(step.text)}")
-                return await self._recipe_dispatch(sub, timing, frame, label), ""
-            return await self._recipe_press_key("delete", timing, frame, label), ""
+                    for _ in range(min(len(existing) + 5, 500)):
+                        if why := await self._recipe_press_key("backspace", timing, frame, label):
+                            return why, ""
+                if step.text:
+                    sub = Command("type", {"text": step.text}, f"type {quote(step.text)}")
+                    if why := await self._recipe_dispatch(sub, timing, frame, label):
+                        return why, ""
+                elif existing:
+                    if why := await self._recipe_press_key("delete", timing, frame, label):
+                        return why, ""
+                if self.cfg.dry_run:
+                    return None, ""
+                await asyncio.sleep(RECIPE_SETTLE_S)
+                el2, why = await self._recipe_resolve(selector, deadline, actionable=False)
+                if el2 is None:
+                    return why, ""
+                actual = el2.get("value") or ""
+                if actual == (step.text or ""):
+                    return None, f"value verified exact after set (attempt {attempt + 1})"
+                el = el2  # retry clears by the actual, possibly appended, length
+            return (
+                f"set did not replace value on {selector.describe()}: "
+                f"wanted {quote(step.text or '')}, actual {quote(actual)}",
+                "",
+            )
         return f"unknown recipe verb {verb!r}", ""  # unreachable: the parser closes the verb set
 
     async def _recipe(self, cmd: Command, timing: ActionTiming, frame: Frame) -> None:
