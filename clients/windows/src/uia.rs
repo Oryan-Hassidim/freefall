@@ -114,6 +114,8 @@ pub mod property {
     pub const IS_DIALOG: i32 = 30174;
     /// UIA_AriaRolePropertyId: "heading", "navigation", "main", ... in browsers.
     pub const ARIA_ROLE: i32 = 30101;
+    /// UIA_AriaPropertiesPropertyId: semicolon-delimited ARIA key=value pairs in browsers.
+    pub const ARIA_PROPERTIES: i32 = 30102;
 
     pub const CACHED: [i32; 12] = [
         BOUNDING_RECTANGLE,
@@ -131,8 +133,8 @@ pub mod property {
     ];
 
     /// Cached too, each only when the system accepts it: they tell a dialog
-    /// (`uia::is_dialog`), and an unknown one reads as "not a dialog".
-    pub const DIALOG: [i32; 4] = [CLASS_NAME, WINDOW_IS_MODAL, IS_DIALOG, ARIA_ROLE];
+    /// (`uia::is_dialog`), or ARIA semantics/states in browsers.
+    pub const DIALOG: [i32; 5] = [CLASS_NAME, WINDOW_IS_MODAL, IS_DIALOG, ARIA_ROLE, ARIA_PROPERTIES];
 }
 
 /// UIA ToggleState enum values (`UIA_ToggleToggleStatePropertyId`).
@@ -161,6 +163,56 @@ pub fn is_expanded(state: Option<i32>) -> bool {
         state,
         Some(expand_collapse_state::EXPANDED | expand_collapse_state::PARTIALLY_EXPANDED)
     )
+}
+
+/// ARIA control states parsed from UIA's `AriaProperties` property (`30102`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AriaStates {
+    pub checked: Option<bool>,
+    pub selected: Option<bool>,
+    pub expanded: Option<bool>,
+}
+
+/// Parse semicolon-delimited UIA `AriaProperties` (`key=value`, `\;` escaped)
+/// for `checked`, `selected`, and `expanded` state fallbacks on ARIA div controls.
+pub fn parse_aria_properties(props: &str) -> AriaStates {
+    let mut out = AriaStates::default();
+    if props.trim().is_empty() {
+        return out;
+    }
+    let mut handle = |entry: &str| {
+        let Some((raw_k, raw_v)) = entry.split_once('=') else {
+            return;
+        };
+        let key = raw_k.trim().to_ascii_lowercase();
+        let key = key.strip_prefix("aria-").unwrap_or(&key);
+        let val = raw_v.trim().to_ascii_lowercase();
+        let truthy = val == "true";
+        match key {
+            "checked" => out.checked = Some(truthy),
+            "selected" => out.selected = Some(truthy),
+            "expanded" => out.expanded = Some(truthy),
+            _ => {}
+        }
+    };
+    let mut start = 0;
+    let mut escaped = false;
+    for (i, &b) in props.as_bytes().iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+        } else if b == b';' {
+            handle(&props[start..i]);
+            start = i + 1;
+        }
+    }
+    if start <= props.len() {
+        handle(&props[start..]);
+    }
+    out
 }
 
 /// The window class of a classic Win32 dialog box (MessageBox, the common
@@ -236,6 +288,8 @@ pub struct UiaElement {
     pub is_modal: bool,
     /// UIA AriaRole ("heading", "navigation", ...), empty when absent.
     pub aria_role: String,
+    /// UIA AriaProperties ("checked=true;selected=true;expanded=true"), empty when absent.
+    pub aria_properties: String,
     pub children: Vec<UiaElement>,
 }
 
@@ -378,6 +432,16 @@ fn to_ax_with_chrome(
         caption_siblings && e.control_type == control::BUTTON && e.automation_id.eq_ignore_ascii_case("Close");
     let chrome = container_chrome || is_chrome_caption_button(e) || caption_close;
     let child_caption_siblings = e.children.iter().any(is_chrome_caption_button);
+    let aria = parse_aria_properties(&e.aria_properties);
+    let selected = !e.is_password && (e.is_selected || aria.selected == Some(true));
+    let checked = !e.is_password
+        && e.toggle_state
+            .map_or(aria.checked == Some(true), |s| is_checked(Some(s)));
+    let expanded = !e.is_password
+        && match e.expand_collapse_state {
+            None | Some(expand_collapse_state::LEAF_NODE) => aria.expanded == Some(true),
+            some => is_expanded(some),
+        };
     AxNode {
         role: semantic_role(&e.aria_role)
             .unwrap_or_else(|| role(e.control_type))
@@ -389,9 +453,9 @@ fn to_ax_with_chrome(
         value: if e.is_password { None } else { e.value.clone() },
         enabled: e.is_enabled,
         focused: !e.is_password && e.has_keyboard_focus,
-        selected: !e.is_password && e.is_selected,
-        checked: !e.is_password && is_checked(e.toggle_state),
-        expanded: !e.is_password && is_expanded(e.expand_collapse_state),
+        selected,
+        checked,
+        expanded,
         secure: e.is_password,
         owner: start_time(e.process_id).map(|start_time| TargetBinding {
             pid: e.process_id,
@@ -1170,5 +1234,138 @@ mod tests {
             out.matches.iter().all(|m| m.name.as_deref() != Some("Password")),
             "password field is never listed"
         );
+    }
+
+    #[test]
+    fn parses_aria_properties_and_falls_back_for_div_aria_controls() {
+        use freefall_client_core::protocol::AxQuery;
+        use freefall_client_core::query::run_query;
+
+        assert_eq!(property::ARIA_PROPERTIES, 30102);
+        assert!(property::DIALOG.contains(&property::ARIA_PROPERTIES));
+
+        assert_eq!(parse_aria_properties(""), AriaStates::default());
+        assert_eq!(
+            parse_aria_properties("checked=true;selected=true;expanded=true"),
+            AriaStates {
+                checked: Some(true),
+                selected: Some(true),
+                expanded: Some(true),
+            }
+        );
+        assert_eq!(
+            parse_aria_properties("checked=mixed;selected=false;expanded=false;haspopup=listbox"),
+            AriaStates {
+                checked: Some(false),
+                selected: Some(false),
+                expanded: Some(false),
+            }
+        );
+        assert_eq!(
+            parse_aria_properties(" Checked = True ; aria-expanded = TRUE ; selected = False "),
+            AriaStates {
+                checked: Some(true),
+                selected: Some(false),
+                expanded: Some(true),
+            }
+        );
+        assert_eq!(
+            parse_aria_properties(r"roledescription=foo\;checked=true;selected=true"),
+            AriaStates {
+                checked: None,
+                selected: Some(true),
+                expanded: None,
+            }
+        );
+
+        let me = TargetBinding {
+            pid: 10,
+            start_time: 99,
+        };
+        let start = |pid: u32| (pid == 10).then_some(99);
+        let el = |control_type, name: &str, y: i64, aria_properties: &str| UiaElement {
+            control_type,
+            name: name.into(),
+            aria_properties: aria_properties.into(),
+            is_enabled: true,
+            process_id: 10,
+            rect: [10, y, 160, 24],
+            ..Default::default()
+        };
+
+        let div_cb = el(control::CHECK_BOX, "Terms Div", 10, "checked=true;readonly=false");
+        let div_cb_off = el(control::CHECK_BOX, "Updates Div", 40, "checked=false");
+        let div_radio = el(control::RADIO_BUTTON, "Pro Div", 70, "checked=true");
+        let div_opt = el(control::LIST_ITEM, "Israel", 100, "selected=true;posinset=1;setsize=3");
+        let div_combo = el(control::COMBO_BOX, "Country Div", 130, "expanded=true;haspopup=listbox");
+        let mut div_leaf_combo = el(control::COMBO_BOX, "Region Div", 160, "expanded=true");
+        div_leaf_combo.expand_collapse_state = Some(expand_collapse_state::LEAF_NODE);
+
+        // Explicit native pattern state still wins over AriaProperties.
+        let mut native_off = el(control::CHECK_BOX, "Native Off", 190, "checked=true");
+        native_off.toggle_state = Some(toggle_state::OFF);
+        let mut native_collapsed = el(control::COMBO_BOX, "Native Collapsed", 220, "expanded=true");
+        native_collapsed.expand_collapse_state = Some(expand_collapse_state::COLLAPSED);
+
+        // Password fields never expose ARIA states.
+        let mut pw = el(control::EDIT, "Secret", 250, "checked=true;selected=true;expanded=true");
+        pw.is_password = true;
+
+        let window = UiaElement {
+            control_type: control::WINDOW,
+            name: "ARIA Form".into(),
+            is_enabled: true,
+            process_id: 10,
+            rect: [0, 0, 800, 600],
+            children: vec![
+                div_cb,
+                div_cb_off,
+                div_radio,
+                div_opt,
+                div_combo,
+                div_leaf_combo,
+                native_off,
+                native_collapsed,
+                pw,
+            ],
+            ..Default::default()
+        };
+
+        let ax_root = to_ax(&window, &start);
+        let ax_pw = ax_root.children.last().unwrap();
+        assert!(!ax_pw.checked && !ax_pw.selected && !ax_pw.expanded);
+
+        let q = AxQuery {
+            query_id: "q".into(),
+            app: None,
+            app_name: None,
+            roles: None,
+            text_contains: None,
+            text_contains_any: None,
+            outline: None,
+            within: None,
+            only_visible: Some(true),
+            only_interactive: Some(true),
+            max_depth: Some(12),
+            max_results: Some(40),
+            timeout_ms: Some(400),
+        };
+        let out = run_query(&[ax_root], me, [800, 600], &q, Instant::now() + Duration::from_secs(5));
+        let states_of = |name: &str| {
+            out.matches
+                .iter()
+                .find(|m| m.name.as_deref() == Some(name))
+                .unwrap_or_else(|| panic!("missing match {name:?} in {:?}", out.matches))
+                .states
+                .clone()
+        };
+        assert_eq!(states_of("Terms Div"), ["enabled", "visible", "checked"]);
+        assert_eq!(states_of("Updates Div"), ["enabled", "visible"]);
+        assert_eq!(states_of("Pro Div"), ["enabled", "visible", "checked"]);
+        assert_eq!(states_of("Israel"), ["enabled", "visible", "selected"]);
+        assert_eq!(states_of("Country Div"), ["enabled", "visible", "expanded"]);
+        assert_eq!(states_of("Region Div"), ["enabled", "visible", "expanded"]);
+        assert_eq!(states_of("Native Off"), ["enabled", "visible"]);
+        assert_eq!(states_of("Native Collapsed"), ["enabled", "visible"]);
     }
 }
