@@ -139,7 +139,7 @@ RECIPE_TIMEOUT_S = 45.0
 RECIPE_WAIT_S = 5.0
 RECIPE_SETTLE_S = 0.15  # app reaction time before the after-step query
 # Roles a combobox popup reports its options under, across clients.
-RECIPE_OPTION_ROLES = {"menuitem", "cell", "row", "text", "button", "link"}
+RECIPE_OPTION_ROLES = {"menuitem", "cell", "row", "text", "button", "link", "option", "listitem"}
 # The before/after snapshot query. Explicit roles (not the bare default)
 # so value-bearing fields report their value on every client: an
 # untargeted Windows query omits field values, which would blank the diff.
@@ -1910,6 +1910,22 @@ class Brain:
             if self.cfg.dry_run:
                 return None  # simulated click opened nothing; assume the option exists
             await self._recipe_press_key("escape", timing, frame, label)
+            # Native select popups may not expose options in the tree;
+            # typeahead on the focused combobox selects by name.
+            el, why = await self._recipe_resolve(step.selector, deadline)
+            if el is None:
+                return why
+            if why := await self._recipe_click(el, timing, frame, label):
+                return why
+            sub = Command("type", {"text": step.text}, f"type {quote(step.text)}")
+            if why := await self._recipe_dispatch(sub, timing, frame, label):
+                return why
+            if why := await self._recipe_press_key("enter", timing, frame, label):
+                return why
+            await asyncio.sleep(RECIPE_SETTLE_S)
+            el, why = await self._recipe_resolve(step.selector, deadline, actionable=False)
+            if el is not None and step.text.lower() in (el.get("value") or el.get("name") or "").lower():
+                return None
             cands = "; ".join(describe_element(e) for e in seen[:6]) or "none"
             return f"no option {quote(step.text)} appeared for {step.selector.describe()}; options seen: {cands}"
         if why := await self._recipe_click(option, timing, frame, label):
