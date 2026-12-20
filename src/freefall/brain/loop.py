@@ -1551,20 +1551,13 @@ class Brain:
                         "Do not repeat it: say the answer and done, act, or query something different."
                     )
                 total_queries = sum(self._query_history.values())
-                if total_queries >= 9:
-                    self.feedback.append(
-                        "Query budget reached. Next turn gets a screenshot; "
-                        "finish from what you have or use the screenshot."
-                    )
-                    self._force_screenshot = True
-                elif total_queries >= 6:
+                if total_queries >= 6:
                     self.feedback.append(
                         "You have run many queries. If the results above answer the task, "
                         "say the answer and done now. Otherwise write screenshot with a reason."
                     )
                 self._query_filters.append(filt)
-                if total_queries < 9:
-                    self._force_screenshot = False
+                self._force_screenshot = False
                 timing.extra["verdict"] = "allow"
                 self.confirmed.append(f"{cmd.as_written} (ok)")
             self._finish_timing(timing)
