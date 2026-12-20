@@ -13,7 +13,8 @@ from freefall.capture.ring import FrameRing
 from freefall.clock import SessionClock
 from freefall.commands import Command, Rejected, parse_line
 from freefall.decide.fake import FakeDecider
-from freefall.elements import normalize_query_filter, parse_query_result, query_lines
+from freefall.brain.prompt import QUERY_PROMPT
+from freefall.elements import normalize_query_filter, parse_query_result, query_header, query_lines
 from freefall.providers.fake import FakeProvider
 from freefall.safety.gate import SafetyGate
 from freefall.safety.killswitch import KillSwitch
@@ -393,8 +394,35 @@ def test_multiple_query_ui_lines_queue_and_merge():
     assert seen[1:] == [{"roles": ["tab"]}, {"text_contains": "Bold"}]
     assert provider.calls[1]["images"] == 0
     ctx = provider.calls[1]["messages"][1].content
-    assert "-- query roles=tab --" in ctx and '#1 tab "Home"' in ctx
-    assert "-- query text='Bold' --" in ctx and '#2 button "Bold"' in ctx
+    assert "-- query roles=tab: 1 match, in 5 ms --" in ctx and '#1 tab "Home"' in ctx
+    assert "-- query text='Bold': 1 match, in 5 ms --" in ctx and '#2 button "Bold"' in ctx
+
+
+def test_query_header_reports_cost():
+    # Planner transparency: match count, elapsed and truncation head every
+    # result, so the model can judge whether querying is paying off.
+    assert query_header(result()) == "-- query: 1 match, in 5 ms --"
+    big = result(elements=[dict(MATCH)] * 40, elapsed_ms=812.4, truncated=True)
+    assert query_header(big, "query outline") == "-- query outline: 40 matches, in 812 ms, truncated --"
+    cold = result(elements=[], elapsed_ms=2500.0)
+    assert query_header(cold) == "-- query: 0 matches, in 2.5 s --"
+
+
+def test_query_prompt_explains_costs_and_tradeoff():
+    # The model is told how query_ui works, when it wins, what it costs,
+    # and that the choice is its own.
+    for phrase in (
+        "walks the app's accessibility tree natively",
+        "no image tokens",
+        "best for native apps, forms, controls, headings and text",
+        "including below the fold",
+        "can take ~1s or more while the tree is built (cold)",
+        "warm queries usually take tens of ms",
+        "match count, elapsed time and whether it was truncated",
+        "switch to screenshot; you may write screenshot at any time",
+        "better for canvas, images, games, custom-drawn UI, layout, colour or visual state",
+    ):
+        assert phrase in QUERY_PROMPT
 
 
 def test_rejected_query_text_is_not_logged_in_feedback():

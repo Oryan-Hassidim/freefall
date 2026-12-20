@@ -15,6 +15,10 @@ use crate::protocol::{AxQuery, AxQueryElement};
 
 /// Nodes visited before the walk is cut (`truncated`).
 const MAX_VISITED: usize = 4000;
+/// Outline walks the whole page by design (headings below the fold are the
+/// value) and a real article tree is ~9k nodes; the tree is already
+/// materialized, so filtering it is cheap. The deadline still bounds it.
+const MAX_VISITED_OUTLINE: usize = 20000;
 /// Longest name/value sent in a match, in characters.
 const MAX_TEXT_CHARS: usize = 200;
 
@@ -251,7 +255,7 @@ fn run_outline(
     let mut stack: Vec<(&AxNode, u32, Option<String>)> = roots.iter().rev().map(|n| (*n, 0, None)).collect();
     while let Some((n, depth, dialog)) = stack.pop() {
         visited += 1;
-        if visited > MAX_VISITED || (visited % 64 == 0 && Instant::now() >= deadline) {
+        if visited > MAX_VISITED_OUTLINE || (visited % 64 == 0 && Instant::now() >= deadline) {
             truncated = true;
             break;
         }
@@ -304,7 +308,23 @@ fn run_outline(
         }
         stack.extend(n.children.iter().rev().map(|c| (c, child_depth, child_dialog.clone())));
     }
-    let error = (matches.is_empty()).then(|| "ax_unavailable".to_string());
+    if Instant::now() >= deadline {
+        // The backend walk may have returned a partial tree at the deadline
+        // (or overrun it): say so instead of presenting a window-only
+        // skeleton as the whole page.
+        truncated = true;
+    }
+    // A skeleton with no content section (window/document only) that was
+    // cut short is a timeout, not an outline: recommend vision rather than
+    // letting the planner loop on an empty map.
+    let contentless = matches.iter().all(|m| matches!(m.role.as_str(), "window" | "document"));
+    let error = if matches.is_empty() {
+        Some("ax_unavailable".to_string())
+    } else if truncated && contentless {
+        Some("ax_timeout".to_string())
+    } else {
+        None
+    };
     QueryOutcome {
         fallback_recommended: error.is_some(),
         matches,
@@ -755,6 +775,23 @@ mod tests {
         assert!(small.truncated);
         assert_eq!(small.error.as_deref(), Some("ax_timeout"));
         assert!(small.fallback_recommended);
+    }
+
+    #[test]
+    fn expired_outline_is_truncated_timeout_not_empty_map() {
+        // Live Einstein failure: backend walk overran the deadline and the
+        // outline came back window-only with truncated=false, so the
+        // planner looped on an empty skeleton.
+        let mut root = node("window", "Albert Einstein - Wikipedia", [0, 0, 1000, 800]);
+        let mut partial = node("group", "", [0, 0, 1000, 800]);
+        partial.title = None;
+        root.children = vec![partial];
+        let mut q = query();
+        q.outline = Some(true);
+        let out = run_query(&[root], APP, [1000, 800], &q, Instant::now());
+        assert!(out.truncated);
+        assert_eq!(out.error.as_deref(), Some("ax_timeout"));
+        assert!(out.fallback_recommended);
     }
 
     #[test]

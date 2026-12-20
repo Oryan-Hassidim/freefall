@@ -42,7 +42,7 @@ from ..commands import (
     quote,
 )
 from ..decide import base as dq
-from ..elements import query_lines
+from ..elements import query_header, query_lines
 from ..decide.base import Decider
 from ..open_links import SCHEME
 from ..providers.base import Message, Provider, ProviderError, blip_delay, next_step, unreadable_reply
@@ -380,21 +380,31 @@ def _redact_query_text(text: str) -> str:
 
 
 def _labeled_query_lines(groups: list[tuple[dict, dict]], space: str) -> list[str]:
-    """Match lines for one or more queued queries. With several queries,
-    each group is headed by the filter that produced it, so the planner
-    can tell its tabs answer from its Bold answer; ids run across groups."""
+    """Match lines for one or more queued queries. Each group is headed
+    by its cost report (match count, elapsed, truncated) so the planner
+    can judge whether querying is paying off; with several queries the
+    header also names the filter that produced it, so the planner can
+    tell its tabs answer from its Bold answer. Ids run across groups."""
     out: list[str] = []
     offset = 0
     for filt, res in groups:
-        if len(groups) > 1:
+        label = "query"
+        if filt.get("outline"):
+            label = "query outline"
+        elif len(groups) > 1:
             bits = []
             if filt.get("roles"):
                 bits.append("roles=" + ",".join(filt["roles"]))
             if filt.get("text_contains"):
                 bits.append(f"text={filt['text_contains']!r}")
+            if filt.get("text_contains_any"):
+                bits.append("text=" + repr("|".join(filt["text_contains_any"])))
+            if filt.get("within"):
+                bits.append(f"within={filt['within']!r}")
             if filt.get("only_interactive") is False:
                 bits.append("all")
-            out.append(f"-- query {' '.join(bits) or 'default'} --")
+            label = f"query {' '.join(bits) or 'default'}"
+        out.append(query_header(res, label))
         renumbered = {
             **res,
             "elements": [{**el, "id": offset + i + 1} for i, el in enumerate(res.get("elements") or [])],
@@ -1980,7 +1990,10 @@ class Brain:
         # query_ui lines have their text= redacted.
         logged_parts = {**parts, "hints": [h for h in self.hints if h not in self.private_hints], "app_notes": None}
         if text_only:
-            logged_parts["elements"] = [f"[{len(query_result.get('elements') or [])} query matches; names not logged]"]
+            logged_parts["elements"] = [
+                query_header(res, "query outline" if filt.get("outline") else "query") + " [names not logged]"
+                for filt, res in self._query_groups
+            ] or [f"[{len(query_result.get('elements') or [])} query matches; names not logged]"]
         logged_parts["confirmed"] = [_redact_query_text(c) for c in self.confirmed]
         logged_parts["feedback"] = [_redact_query_text(f) for f in self.feedback]
         logged = build_context(**logged_parts)

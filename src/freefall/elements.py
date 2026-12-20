@@ -265,6 +265,20 @@ def parse_query_result(data: dict, filt: dict) -> dict:
     return result
 
 
+def query_header(result: dict, label: str = "query") -> str:
+    """One-line cost report heading a query result, so the planner sees
+    what the query actually cost and can adapt (drill in, or switch to a
+    screenshot): `-- query outline: 40 matches in 812 ms, truncated --`.
+    Counts and timing only, never element names, so it is log-safe."""
+    n = len(result.get("elements") or [])
+    elapsed = result.get("elapsed_ms") or 0
+    when = f"{elapsed / 1000:.1f} s" if elapsed >= 1000 else f"{elapsed:.0f} ms"
+    bits = [f"{n} match" if n == 1 else f"{n} matches", f"in {when}"]
+    if result.get("truncated"):
+        bits.append("truncated")
+    return f"-- {label}: {', '.join(bits)} --"
+
+
 def query_lines(result: dict, space: str = "pixels") -> list[str]:
     """Compact prompt lines for query matches: `#2 button "Search" @734,144`."""
     frame = result.get("frame") or [0, 0]

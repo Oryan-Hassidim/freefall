@@ -1584,11 +1584,12 @@ class Session:
         key = "ax_" + uuid.uuid4().hex
         data = {k: v for k, v in filt.items() if v is not None}
         # Generous wait, one attempt: the client is single-threaded and a
-        # query can land behind a capture+table tick or page navigation.
-        # Retrying only queues more tree walks behind it; waiting lets the
-        # one query answer (~90 ms once the client is free) instead of
-        # paying for a screenshot turn.
-        reply = await self.request(key, "ax.query", filt["timeout_ms"] / 1000 + 4.0, query_id=key, **data)
+        # query can land behind a capture+table tick or page navigation,
+        # and a cold tree build is slow on its own (Word ribbon 2.5-3.8 s,
+        # a large article ~1.1 s). Retrying only queues more tree walks
+        # behind it; waiting lets the one query answer instead of paying
+        # for a screenshot turn.
+        reply = await self.request(key, "ax.query", filt["timeout_ms"] / 1000 + 6.0, query_id=key, **data)
         if not reply:
             return query_error_result("ax_timeout")
         if "matches" not in reply:
