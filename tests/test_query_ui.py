@@ -483,3 +483,22 @@ def test_text_contains_any_normalizes_and_reads_text():
 def test_outline_and_within_normalize():
     filt = normalize_query_filter({"outline": True, "within": "Infobox"})
     assert filt["outline"] is True and filt["within"] == "Infobox"
+    assert filt["only_visible"] is False
+
+
+def test_outline_keeps_below_fold_headings():
+    filt = normalize_query_filter({"outline": True})
+    data = {
+        "app": "msedge",
+        "frame": [1280, 800],
+        "matches": [
+            {"id": 1, "role": "window", "name": "Article", "bounds": [0, 0, 1280, 800], "states": ["enabled", "visible"]},
+            {"id": 2, "role": "heading", "name": "Below Fold", "bounds": [20, 3000, 300, 40], "states": ["enabled", "visible"]},
+        ],
+        "elapsed_ms": 120.0,
+        "truncated": False,
+        "fallback_recommended": False,
+    }
+    res = parse_query_result(data, filt)
+    assert [e["name"] for e in res["elements"]] == ["Article", "Below Fold"]
+    assert res["truncated"] is False

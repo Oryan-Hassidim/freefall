@@ -3,6 +3,8 @@
 //! a cache request scoped to the target's top-level windows) and hands them
 //! here, so the mapping and the privacy rules are tested on any OS.
 
+use std::time::{Duration, Instant};
+
 use freefall_client_core::backend::AxAction;
 use freefall_client_core::privacy::{AxNode, TargetBinding};
 use freefall_client_core::protocol::AxElement;
@@ -16,18 +18,30 @@ pub mod control {
     pub const HYPERLINK: i32 = 50005;
     pub const IMAGE: i32 = 50006;
     pub const LIST_ITEM: i32 = 50007;
+    pub const LIST: i32 = 50008;
     pub const MENU_ITEM: i32 = 50011;
+    pub const PROGRESS_BAR: i32 = 50012;
     pub const RADIO_BUTTON: i32 = 50013;
+    pub const SCROLL_BAR: i32 = 50014;
     pub const SLIDER: i32 = 50015;
     pub const SPINNER: i32 = 50016;
     pub const TAB_ITEM: i32 = 50019;
     pub const TEXT: i32 = 50020;
+    pub const TOOL_TIP: i32 = 50022;
+    pub const TREE: i32 = 50023;
     pub const TREE_ITEM: i32 = 50024;
+    pub const CUSTOM: i32 = 50025;
+    pub const GROUP: i32 = 50026;
+    pub const THUMB: i32 = 50027;
+    pub const DATA_GRID: i32 = 50028;
     pub const DATA_ITEM: i32 = 50029;
     pub const DOCUMENT: i32 = 50030;
     pub const SPLIT_BUTTON: i32 = 50031;
     pub const WINDOW: i32 = 50032;
+    pub const PANE: i32 = 50033;
+    pub const TABLE: i32 = 50036;
     pub const TITLE_BAR: i32 = 50037;
+    pub const SEPARATOR: i32 = 50038;
 }
 
 /// Semantic role from AriaRole when the browser/app provides one: this is
@@ -42,8 +56,8 @@ pub fn semantic_role(aria_role: &str) -> Option<&'static str> {
         "complementary" => Some("complementary"),
         "region" => Some("region"),
         "form" => Some("form"),
-        "table" => Some("table"),
-        "list" => Some("list"),
+        "table" | "grid" | "treegrid" => Some("table"),
+        "list" | "listbox" => Some("list"),
         "search" => Some("search"),
         _ => None,
     }
@@ -60,6 +74,8 @@ pub fn role(control_type: i32) -> &'static str {
         MENU_ITEM => "menuitem",
         DATA_ITEM => "cell",
         LIST_ITEM | TREE_ITEM => "row",
+        TABLE | DATA_GRID => "table",
+        LIST => "list",
         CHECK_BOX => "checkbox",
         RADIO_BUTTON => "radio",
         COMBO_BOX => "combobox",
@@ -180,10 +196,117 @@ fn non_empty(s: &str) -> Option<String> {
     (!s.trim().is_empty()).then(|| s.to_string())
 }
 
+/// Minimum post-BuildCache walk allowance so a slow synchronous BuildCache
+/// cannot cause `read_node` to abort at depth 0 with zero content.
+pub const POST_BUILD_CACHE_WALK_FLOOR: Duration = Duration::from_millis(250);
+
+/// Effective deadline for walking the already-materialized UIA cache.
+pub fn walk_deadline_after_build(materialize_deadline: Option<Instant>, after_build: Instant) -> Option<Instant> {
+    materialize_deadline.map(|md| md.max(after_build + POST_BUILD_CACHE_WALK_FLOOR))
+}
+
+pub fn is_chrome_container_props(control_type: i32, automation_id: &str) -> bool {
+    control_type == control::TITLE_BAR
+        || automation_id.eq_ignore_ascii_case("TitleBar")
+        || automation_id.eq_ignore_ascii_case("SystemMenuBar")
+}
+
 fn is_chrome_container(e: &UiaElement) -> bool {
-    e.control_type == control::TITLE_BAR
-        || e.automation_id.eq_ignore_ascii_case("TitleBar")
-        || e.automation_id.eq_ignore_ascii_case("SystemMenuBar")
+    is_chrome_container_props(e.control_type, &e.automation_id)
+}
+
+/// Whether an outline walk can skip a node and its entire subtree before
+/// allocating its remaining cached strings.
+pub fn outline_skip_node(
+    control_type: i32,
+    aria_role: &str,
+    automation_id: &str,
+    is_dialog: bool,
+    under_dialog: bool,
+) -> bool {
+    if is_chrome_container_props(control_type, automation_id) {
+        return true;
+    }
+    if is_dialog || semantic_role(aria_role).is_some() {
+        return false;
+    }
+    use control::*;
+    matches!(
+        control_type,
+        IMAGE | SEPARATOR | SCROLL_BAR | THUMB | PROGRESS_BAR | TOOL_TIP
+    ) || (control_type == TEXT && !under_dialog)
+}
+
+/// Whether an outline walk can keep an atomic control node (for descendant
+/// counts) without descending into its internal children.
+pub fn outline_skip_children(control_type: i32, aria_role: &str, is_dialog: bool, under_dialog: bool) -> bool {
+    if is_dialog || under_dialog || semantic_role(aria_role).is_some() {
+        return false;
+    }
+    use control::*;
+    matches!(
+        control_type,
+        BUTTON | SPLIT_BUTTON | CHECK_BOX | RADIO_BUTTON | TAB_ITEM | MENU_ITEM | SLIDER | SPINNER | EDIT | COMBO_BOX
+    )
+}
+
+/// Whether an element in an outline walk is an unnamed wrapper group whose
+/// children should be promoted directly to its parent.
+pub fn is_unnamed_outline_wrapper(e: &UiaElement, under_dialog: bool) -> bool {
+    if under_dialog || is_dialog(e) || e.is_password {
+        return false;
+    }
+    let effective_role = semantic_role(&e.aria_role).unwrap_or_else(|| role(e.control_type));
+    effective_role == "group" && e.name.trim().is_empty() && e.help_text.trim().is_empty()
+}
+
+/// True when `rect` (`[x, y, w, h]`) has positive size and does not intersect
+/// `region` (`[x, y, w, h]`). Zero/negative-sized rects return false so
+/// unreported container bounds are never pruned.
+pub fn is_strictly_offscreen(rect: [i64; 4], region: [f64; 4]) -> bool {
+    if rect[2] <= 0 || rect[3] <= 0 {
+        return false;
+    }
+    let left = rect[0] as f64;
+    let top = rect[1] as f64;
+    let right = (rect[0] + rect[2]) as f64;
+    let bottom = (rect[1] + rect[3]) as f64;
+    right <= region[0] || left >= region[0] + region[2] || bottom <= region[1] || top >= region[1] + region[3]
+}
+
+/// Whether a normal `only_visible` filtered query can skip a strictly
+/// offscreen leaf/decorative control. Never skips containers or dialogs.
+pub fn visible_query_skip_offscreen(
+    control_type: i32,
+    rect: [i64; 4],
+    region: [f64; 4],
+    is_dialog: bool,
+    under_dialog: bool,
+) -> bool {
+    if is_dialog || under_dialog || !is_strictly_offscreen(rect, region) {
+        return false;
+    }
+    use control::*;
+    matches!(
+        control_type,
+        TEXT | IMAGE
+            | HYPERLINK
+            | BUTTON
+            | SPLIT_BUTTON
+            | CHECK_BOX
+            | RADIO_BUTTON
+            | TAB_ITEM
+            | MENU_ITEM
+            | SLIDER
+            | SPINNER
+            | EDIT
+            | COMBO_BOX
+            | SEPARATOR
+            | SCROLL_BAR
+            | THUMB
+            | PROGRESS_BAR
+            | TOOL_TIP
+    )
 }
 
 fn is_chrome_caption_button(e: &UiaElement) -> bool {
@@ -721,5 +844,140 @@ mod tests {
         ];
         let node = to_ax(&bare, &start);
         assert!(node.children[0].chrome && node.children[1].chrome);
+    }
+
+    #[test]
+    fn maps_grid_treegrid_listbox_and_table_controls() {
+        assert_eq!(semantic_role("grid"), Some("table"));
+        assert_eq!(semantic_role("treegrid"), Some("table"));
+        assert_eq!(semantic_role("listbox"), Some("list"));
+        assert_eq!(semantic_role("table"), Some("table"));
+        assert_eq!(semantic_role("list"), Some("list"));
+        assert_eq!(role(control::DATA_GRID), "table");
+        assert_eq!(role(control::TABLE), "table");
+        assert_eq!(role(control::LIST), "list");
+        assert_eq!(role(control::COMBO_BOX), "combobox");
+        assert_eq!(role(control::TREE), "group");
+    }
+
+    #[test]
+    fn outline_and_offscreen_pruning_helpers() {
+        assert!(outline_skip_node(control::TITLE_BAR, "", "", false, false));
+        assert!(outline_skip_node(control::PANE, "", "TitleBar", false, false));
+        assert!(outline_skip_node(control::PANE, "", "SystemMenuBar", false, false));
+        assert!(outline_skip_node(control::TEXT, "", "", false, false));
+        assert!(!outline_skip_node(control::TEXT, "", "", false, true));
+        assert!(!outline_skip_node(control::TEXT, "heading", "", false, false));
+        assert!(outline_skip_node(control::IMAGE, "", "", false, false));
+        assert!(outline_skip_node(control::SCROLL_BAR, "", "", false, false));
+        assert!(!outline_skip_node(control::GROUP, "", "", true, false));
+
+        assert!(outline_skip_children(control::BUTTON, "", false, false));
+        assert!(outline_skip_children(control::EDIT, "", false, false));
+        assert!(!outline_skip_children(control::HYPERLINK, "", false, false));
+        assert!(!outline_skip_children(control::GROUP, "", false, false));
+        assert!(!outline_skip_children(control::DOCUMENT, "", false, false));
+        assert!(!outline_skip_children(control::BUTTON, "", true, false));
+        assert!(!outline_skip_children(control::BUTTON, "", false, true));
+
+        let unnamed_group = UiaElement {
+            control_type: control::GROUP,
+            ..Default::default()
+        };
+        let unnamed_pane = UiaElement {
+            control_type: control::PANE,
+            ..Default::default()
+        };
+        let named_group = UiaElement {
+            control_type: control::GROUP,
+            name: "Sidebar".into(),
+            ..Default::default()
+        };
+        let semantic_main = UiaElement {
+            control_type: control::GROUP,
+            aria_role: "main".into(),
+            ..Default::default()
+        };
+        let semantic_nav = UiaElement {
+            control_type: control::GROUP,
+            aria_role: "navigation".into(),
+            ..Default::default()
+        };
+        let dialog_group = UiaElement {
+            control_type: control::GROUP,
+            is_dialog: true,
+            ..Default::default()
+        };
+        assert!(is_unnamed_outline_wrapper(&unnamed_group, false));
+        assert!(is_unnamed_outline_wrapper(&unnamed_pane, false));
+        assert!(!is_unnamed_outline_wrapper(&unnamed_group, true));
+        assert!(!is_unnamed_outline_wrapper(&named_group, false));
+        assert!(!is_unnamed_outline_wrapper(&semantic_main, false));
+        assert!(!is_unnamed_outline_wrapper(&semantic_nav, false));
+        assert!(!is_unnamed_outline_wrapper(&dialog_group, false));
+
+        let region = [0.0, 0.0, 1280.0, 800.0];
+        assert!(visible_query_skip_offscreen(
+            control::BUTTON,
+            [10, 900, 80, 24],
+            region,
+            false,
+            false
+        ));
+        assert!(!visible_query_skip_offscreen(
+            control::BUTTON,
+            [10, 790, 80, 24],
+            region,
+            false,
+            false
+        ));
+        assert!(!visible_query_skip_offscreen(
+            control::BUTTON,
+            [10, 900, 0, 0],
+            region,
+            false,
+            false
+        ));
+        assert!(!visible_query_skip_offscreen(
+            control::GROUP,
+            [10, 900, 200, 200],
+            region,
+            false,
+            false
+        ));
+        assert!(!visible_query_skip_offscreen(
+            control::DOCUMENT,
+            [10, 900, 200, 200],
+            region,
+            false,
+            false
+        ));
+        assert!(!visible_query_skip_offscreen(
+            control::PANE,
+            [10, 900, 200, 200],
+            region,
+            false,
+            false
+        ));
+        assert!(!visible_query_skip_offscreen(
+            control::BUTTON,
+            [10, 900, 80, 24],
+            region,
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn walk_deadline_after_build_enforces_floor_and_preserves_headroom() {
+        let now = Instant::now();
+        let expired = now - Duration::from_millis(500);
+        assert_eq!(
+            walk_deadline_after_build(Some(expired), now),
+            Some(now + POST_BUILD_CACHE_WALK_FLOOR)
+        );
+        let generous = now + Duration::from_secs(2);
+        assert_eq!(walk_deadline_after_build(Some(generous), now), Some(generous));
+        assert_eq!(walk_deadline_after_build(None, now), None);
     }
 }

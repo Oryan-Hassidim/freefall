@@ -19,7 +19,7 @@ use std::rc::Rc;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::{Accessibility, AxAction, Capture, Frame, TreeOptions};
+use freefall_client_core::backend::{Accessibility, AxAction, Capture, Frame, TreeOptions, TreeRead};
 use freefall_client_core::privacy::{self, AxNode, CapturePlan, CaptureScope, TargetBinding, WindowInfo};
 use freefall_client_core::protocol::{AxElement, AxQuery, BrainEvent, DisplayInfo, Mode};
 use freefall_client_core::query;
@@ -147,10 +147,10 @@ impl Accessibility for RecordingAx {
         region: [f64; 4],
         frame: [u32; 2],
         options: TreeOptions,
-    ) -> Result<Vec<AxNode>, String> {
+    ) -> Result<TreeRead, String> {
         self.reads.borrow_mut().push(target);
         let t = self.inner.tree_with_options(target, region, frame, options)?;
-        self.trees.borrow_mut().push(t.clone());
+        self.trees.borrow_mut().push(t.nodes.clone());
         Ok(t)
     }
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {

@@ -52,9 +52,27 @@ pub struct TreeOptions {
     /// read one level deeper so the core can still report `truncated` when
     /// the query depth cuts children it would otherwise never see.
     pub max_depth: usize,
-    /// Wall-clock deadline for the walk; on expiry the backend returns partial
-    /// nodes read so far instead of continuing.
+    /// Wall-clock deadline for tree materialization; on expiry the backend
+    /// returns partial nodes read so far instead of continuing.
     pub deadline: Option<Instant>,
+    /// Semantic outline query (`query_ui outline`): full-page walk (never
+    /// viewport-limited), safe to prune chrome, decorative leaves, and
+    /// unnamed empty wrappers during materialization.
+    pub outline: bool,
+    /// Normal filtered query asking only for elements inside the frame
+    /// (ignored when `outline` is true).
+    pub only_visible: bool,
+}
+
+/// Result of a bounded accessibility tree read (`tree_with_options`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TreeRead {
+    pub nodes: Vec<AxNode>,
+    /// True when the backend stopped early (node cap, depth cap, or budget
+    /// expiry) and the returned tree is partial.
+    pub truncated: bool,
+    /// True when the backend's materialization budget expired.
+    pub timed_out: bool,
 }
 
 pub trait Accessibility {
@@ -69,8 +87,12 @@ pub trait Accessibility {
         region: [f64; 4],
         frame: [u32; 2],
         _options: TreeOptions,
-    ) -> Result<Vec<AxNode>, String> {
-        self.tree(target, region, frame)
+    ) -> Result<TreeRead, String> {
+        Ok(TreeRead {
+            nodes: self.tree(target, region, frame)?,
+            truncated: false,
+            timed_out: false,
+        })
     }
     /// Act on an element without the pointer (invoke, focus, set value).
     /// Returns the `observed.via` value: ax-press, ax-focus, ax-insert, ax-value.

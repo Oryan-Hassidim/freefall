@@ -8,7 +8,7 @@
 //! every node, prunes by depth/visibility, and applies the role, text and
 //! interactive filters during the walk.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::privacy::{AxNode, TargetBinding, dialog_text};
 use crate::protocol::{AxQuery, AxQueryElement};
@@ -21,6 +21,23 @@ const MAX_VISITED: usize = 4000;
 const MAX_VISITED_OUTLINE: usize = 20000;
 /// Longest name/value sent in a match, in characters.
 const MAX_TEXT_CHARS: usize = 200;
+
+/// Default `timeout_ms` when the query omits one.
+pub const DEFAULT_TIMEOUT_MS: u32 = 700;
+/// Cap on the separate tree-materialization budget (ms).
+pub const MATERIALIZE_CAP_MS: u64 = 4000;
+/// Scale factor applied to `timeout_ms` for tree materialization.
+pub const MATERIALIZE_SCALE: u64 = 6;
+/// Cap on the separate filtering budget (ms), started after materialization.
+pub const FILTER_CAP_MS: u64 = 500;
+
+/// Split a query timeout into `(materialization_budget, filter_budget)`.
+pub fn budgets(timeout_ms: Option<u32>) -> (Duration, Duration) {
+    let raw = timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS) as u64;
+    let materialize_ms = raw.saturating_mul(MATERIALIZE_SCALE).min(MATERIALIZE_CAP_MS).max(raw);
+    let filter_ms = raw.min(FILTER_CAP_MS);
+    (Duration::from_millis(materialize_ms), Duration::from_millis(filter_ms))
+}
 
 const INTERACTIVE: [&str; 20] = [
     "button",
@@ -241,6 +258,13 @@ fn descendant_summary(n: &AxNode, binding: TargetBinding) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(", "))
 }
 
+fn is_outline_semantic(n: &AxNode, name: Option<&str>) -> bool {
+    n.dialog
+        || (SEMANTIC.contains(&n.role.as_str())
+            && (n.role != "group" || name.is_some())
+            && (name.is_some() || matches!(n.role.as_str(), "window" | "document" | "main")))
+}
+
 fn run_outline(
     roots: &[&AxNode],
     binding: TargetBinding,
@@ -250,23 +274,26 @@ fn run_outline(
 ) -> QueryOutcome {
     let mut matches: Vec<AxQueryElement> = Vec::new();
     let mut truncated = false;
+    let mut timed_out = false;
     let mut visited = 0usize;
     // (node, semantic depth, dialog text)
     let mut stack: Vec<(&AxNode, u32, Option<String>)> = roots.iter().rev().map(|n| (*n, 0, None)).collect();
     while let Some((n, depth, dialog)) = stack.pop() {
         visited += 1;
-        if visited > MAX_VISITED_OUTLINE || (visited % 64 == 0 && Instant::now() >= deadline) {
+        if visited > MAX_VISITED_OUTLINE {
             truncated = true;
+            break;
+        }
+        if visited % 64 == 0 && Instant::now() >= deadline {
+            truncated = true;
+            timed_out = true;
             break;
         }
         if n.secure || n.owner != Some(binding) || n.chrome {
             continue;
         }
         let name = node_name(n);
-        let semantic = n.dialog
-            || (SEMANTIC.contains(&n.role.as_str())
-                && (n.role != "group" || name.is_some())
-                && (name.is_some() || matches!(n.role.as_str(), "window" | "document" | "main")));
+        let semantic = is_outline_semantic(n, name.as_deref());
         let child_depth = if semantic { depth + 1 } else { depth };
         let child_dialog = if n.dialog {
             Some(dialog_text(n, binding))
@@ -306,20 +333,28 @@ fn run_outline(
             });
             let _ = frame;
         }
-        stack.extend(n.children.iter().rev().map(|c| (c, child_depth, child_dialog.clone())));
+        stack.extend(
+            n.children
+                .iter()
+                .rev()
+                .filter(|c| !c.children.is_empty() || is_outline_semantic(c, node_name(c).as_deref()))
+                .map(|c| (c, child_depth, child_dialog.clone())),
+        );
     }
     if Instant::now() >= deadline {
         // The backend walk may have returned a partial tree at the deadline
         // (or overrun it): say so instead of presenting a window-only
         // skeleton as the whole page.
         truncated = true;
+        timed_out = true;
     }
     // A skeleton with no content section (window/document only) that was
     // cut short is a timeout, not an outline: recommend vision rather than
-    // letting the planner loop on an empty map.
+    // letting the planner loop on an empty map. A partial outline that did
+    // reach content stays usable, honestly marked truncated.
     let contentless = matches.iter().all(|m| matches!(m.role.as_str(), "window" | "document"));
     let error = if matches.is_empty() {
-        Some("ax_unavailable".to_string())
+        Some(if timed_out { "ax_timeout" } else { "ax_unavailable" }.to_string())
     } else if truncated && contentless {
         Some("ax_timeout".to_string())
     } else {
@@ -442,12 +477,15 @@ pub fn run_query(
                     })
                     .min()
             };
-            if role_ok && rank.is_some() && (name.is_some() || interactive) {
+            if role_ok
+                && let Some(rank) = rank
+                && (name.is_some() || interactive)
+            {
                 if matches.len() >= 150 {
                     truncated = true;
                     break;
                 }
-                ranks.push(rank.unwrap());
+                ranks.push(rank);
                 let mut states = vec![if n.enabled { "enabled" } else { "disabled" }.to_string()];
                 if visible {
                     states.push("visible".to_string());
@@ -913,11 +951,7 @@ mod tests {
             wrap(node("heading", "Legacy", [200, 400, 300, 30])),
         ];
         let mut doc = node("document", "Albert Einstein", [0, 0, 1000, 800]);
-        doc.children = vec![
-            section("Contents", 38),
-            wrap(main),
-            section("Languages", 235),
-        ];
+        doc.children = vec![section("Contents", 38), wrap(main), section("Languages", 235)];
         let mut root = node("window", "Albert Einstein - Wikipedia", [0, 0, 1000, 800]);
         root.children = vec![wrap(wrap(doc))];
         let mut q = query();
@@ -935,5 +969,59 @@ mod tests {
         }
         assert_eq!(out.matches.len(), 8);
         assert!(!out.fallback_recommended);
+    }
+
+    #[test]
+    fn budgets_scale_materialization_and_cap_filtering() {
+        assert_eq!(budgets(None), (Duration::from_millis(4000), Duration::from_millis(500)));
+        assert_eq!(
+            budgets(Some(50)),
+            (Duration::from_millis(300), Duration::from_millis(50))
+        );
+        assert_eq!(
+            budgets(Some(400)),
+            (Duration::from_millis(2400), Duration::from_millis(400))
+        );
+        assert_eq!(
+            budgets(Some(5000)),
+            (Duration::from_millis(5000), Duration::from_millis(500))
+        );
+    }
+
+    #[test]
+    fn outline_deadline_expiry_marks_truncated_or_timeout() {
+        let mut root = node("window", "App", [0, 0, 1280, 800]);
+        root.children = vec![
+            node("heading", "Intro", [20, 40, 300, 30]),
+            node("heading", "History", [20, 120, 300, 30]),
+        ];
+        let mut q = query();
+        q.outline = Some(true);
+        let partial = run_query(&[root], APP, [1280, 800], &q, Instant::now());
+        assert!(partial.truncated);
+        assert!(partial.error.is_none());
+        assert!(!partial.matches.is_empty());
+        assert!(!partial.fallback_recommended);
+
+        let empty = run_query(&[], APP, [1280, 800], &q, Instant::now());
+        assert!(empty.truncated);
+        assert_eq!(empty.error.as_deref(), Some("ax_timeout"));
+        assert!(empty.fallback_recommended);
+    }
+
+    #[test]
+    fn outline_keeps_below_fold_headings() {
+        let mut root = node("window", "App", [0, 0, 1280, 800]);
+        root.children = vec![
+            node("heading", "Top Heading", [20, 40, 300, 30]),
+            node("heading", "Below Fold", [20, 3000, 300, 30]),
+        ];
+        let mut q = query();
+        q.outline = Some(true);
+        let out = run(&[root], &q);
+        let names: Vec<_> = out.matches.iter().filter_map(|m| m.name.as_deref()).collect();
+        assert_eq!(names, ["App", "Top Heading", "Below Fold"]);
+        assert!(!out.truncated);
+        assert!(out.error.is_none());
     }
 }

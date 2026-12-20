@@ -15,7 +15,7 @@
 
 use std::time::Instant;
 
-use freefall_client_core::backend::{Accessibility, AxAction, TreeOptions};
+use freefall_client_core::backend::{Accessibility, AxAction, TreeOptions, TreeRead};
 use freefall_client_core::privacy::{AxNode, TargetBinding};
 use freefall_client_core::protocol::AxElement;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
@@ -23,16 +23,19 @@ use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
     IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern, IUIAutomationSelectionItemPattern,
     IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Subtree, UIA_AutomationIdPropertyId,
-    UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId,
-    UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId,
-    UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_PROPERTY_ID,
-    UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TitleBarControlTypeId, UIA_TogglePatternId,
-    UIA_ValuePatternId, UIA_WindowIsModalPropertyId,
+    UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_CustomControlTypeId,
+    UIA_DataGridControlTypeId, UIA_ExpandCollapsePatternId, UIA_GroupControlTypeId, UIA_HelpTextPropertyId,
+    UIA_InvokePatternId, UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId,
+    UIA_LegacyIAccessiblePatternId, UIA_ListControlTypeId, UIA_NamePropertyId, UIA_PROPERTY_ID, UIA_PaneControlTypeId,
+    UIA_ProcessIdPropertyId, UIA_ProgressBarControlTypeId, UIA_ScrollBarControlTypeId, UIA_SelectionItemPatternId,
+    UIA_SeparatorControlTypeId, UIA_TableControlTypeId, UIA_ThumbControlTypeId, UIA_TitleBarControlTypeId,
+    UIA_TogglePatternId, UIA_ToolTipControlTypeId, UIA_TreeControlTypeId, UIA_ValuePatternId,
+    UIA_WindowIsModalPropertyId,
 };
 use windows::core::BSTR;
 
 use super::probe;
-use crate::uia::{self, Patterns, UiaAct, UiaElement, property};
+use crate::uia::{self, Patterns, UiaAct, UiaElement, control, property};
 use crate::winlist;
 
 // The pure module's ids are the SDK's: checked when this compiles for Windows.
@@ -48,12 +51,39 @@ const _: () = {
     assert!(UIA_ClassNamePropertyId.0 == property::CLASS_NAME);
     assert!(UIA_WindowIsModalPropertyId.0 == property::WINDOW_IS_MODAL);
     assert!(UIA_IsDialogPropertyId.0 == property::IS_DIALOG);
-    assert!(UIA_TitleBarControlTypeId.0 == crate::uia::control::TITLE_BAR);
+    assert!(UIA_TitleBarControlTypeId.0 == control::TITLE_BAR);
+    assert!(UIA_ListControlTypeId.0 == control::LIST);
+    assert!(UIA_ProgressBarControlTypeId.0 == control::PROGRESS_BAR);
+    assert!(UIA_ScrollBarControlTypeId.0 == control::SCROLL_BAR);
+    assert!(UIA_ToolTipControlTypeId.0 == control::TOOL_TIP);
+    assert!(UIA_TreeControlTypeId.0 == control::TREE);
+    assert!(UIA_CustomControlTypeId.0 == control::CUSTOM);
+    assert!(UIA_GroupControlTypeId.0 == control::GROUP);
+    assert!(UIA_ThumbControlTypeId.0 == control::THUMB);
+    assert!(UIA_DataGridControlTypeId.0 == control::DATA_GRID);
+    assert!(UIA_PaneControlTypeId.0 == control::PANE);
+    assert!(UIA_TableControlTypeId.0 == control::TABLE);
+    assert!(UIA_SeparatorControlTypeId.0 == control::SEPARATOR);
 };
 
 /// Bounds of one read, so a huge app cannot stall the session.
 const MAX_NODES: usize = 3000;
+const MAX_OUTLINE_NODES: usize = 8000;
+const MAX_SCAN_NODES: usize = 25_000;
 const MAX_DEPTH: usize = 40;
+
+struct WalkState {
+    opts: TreeOptions,
+    save_live: bool,
+    region: [f64; 4],
+    kept: usize,
+    scanned: usize,
+    max_kept: usize,
+    max_scanned: usize,
+    walk_deadline: Option<Instant>,
+    truncated: bool,
+    timed_out: bool,
+}
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |e| format!("uia: {what}: {e}")
@@ -116,75 +146,140 @@ impl WinAx {
         }
     }
 
-    /// One cached element to the pure struct; its value read only when allowed.
+    /// One cached element (or promoted children for unnamed outline wrappers)
+    /// to the pure struct; its value read only when allowed.
     fn read_node(
         &mut self,
         e: &IUIAutomationElement,
         under_password: bool,
+        under_dialog: bool,
         depth: usize,
-        opts: TreeOptions,
-        save_live: bool,
-        visited: &mut usize,
-    ) -> Result<UiaElement, String> {
+        state: &mut WalkState,
+    ) -> Result<Vec<UiaElement>, String> {
+        state.scanned += 1;
+        if state.scanned > state.max_scanned || state.kept >= state.max_kept {
+            state.truncated = true;
+            return Ok(Vec::new());
+        }
+        if depth > 0 && state.scanned % 64 == 0 && state.walk_deadline.is_some_and(|d| Instant::now() >= d) {
+            state.truncated = true;
+            state.timed_out = true;
+            return Ok(Vec::new());
+        }
         // SAFETY: cached reads on an element from this thread's UIA client.
         unsafe {
             let control_type = e.CachedControlType().map(|c| c.0).unwrap_or(0); // unknown: "group", never listed as a control
             let is_password = e.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(true); // unknown: treat as secret
             let r = e.CachedBoundingRectangle().unwrap_or_default();
-            let handle = *visited;
-            *visited += 1;
+            let rect = [
+                r.left as i64,
+                r.top as i64,
+                (r.right - r.left) as i64,
+                (r.bottom - r.top) as i64,
+            ];
+            let is_dialog = cached_bool(e, property::IS_DIALOG);
+            let is_modal = cached_bool(e, property::WINDOW_IS_MODAL);
+            let aria_role = cached_string(e, property::ARIA_ROLE);
+            let is_dlg_hint = is_dialog || is_modal;
+            if !state.save_live {
+                if state.opts.outline {
+                    if uia::outline_skip_node(control_type, &aria_role, "", is_dlg_hint, under_dialog) {
+                        return Ok(Vec::new());
+                    }
+                } else if state.opts.only_visible
+                    && uia::visible_query_skip_offscreen(control_type, rect, state.region, is_dlg_hint, under_dialog)
+                {
+                    return Ok(Vec::new());
+                }
+            }
+            let automation_id = e.CachedAutomationId().map(|s| s.to_string()).unwrap_or_default();
+            if !state.save_live
+                && state.opts.outline
+                && uia::outline_skip_node(control_type, &aria_role, &automation_id, is_dlg_hint, under_dialog)
+            {
+                return Ok(Vec::new());
+            }
             let mut out = UiaElement {
-                handle,
+                handle: 0,
                 control_type,
                 name: e.CachedName().map(|s| s.to_string()).unwrap_or_default(),
-                automation_id: e.CachedAutomationId().map(|s| s.to_string()).unwrap_or_default(),
+                automation_id,
                 help_text: e.CachedHelpText().map(|s| s.to_string()).unwrap_or_default(),
                 is_enabled: e.CachedIsEnabled().map(|b| b.as_bool()).unwrap_or(false),
                 is_password,
                 process_id: e.CachedProcessId().unwrap_or(0) as u32,
                 class_name: e.CachedClassName().map(|s| s.to_string()).unwrap_or_default(),
-                is_dialog: cached_bool(e, property::IS_DIALOG),
-                is_modal: cached_bool(e, property::WINDOW_IS_MODAL),
-                aria_role: cached_string(e, property::ARIA_ROLE),
-                // Screen rect for now; mapped to frame pixels by `tree`.
-                rect: [
-                    r.left as i64,
-                    r.top as i64,
-                    (r.right - r.left) as i64,
-                    (r.bottom - r.top) as i64,
-                ],
+                is_dialog,
+                is_modal,
+                aria_role,
+                // Screen rect for now; mapped to frame pixels by `read_tree`.
+                rect,
                 ..Default::default()
             };
-            if save_live {
-                self.store.push(e.clone());
+            let collapse_wrapper =
+                !state.save_live && state.opts.outline && uia::is_unnamed_outline_wrapper(&out, under_dialog);
+            if !collapse_wrapper {
+                out.handle = if state.save_live {
+                    let h = self.store.len();
+                    self.store.push(e.clone());
+                    h
+                } else {
+                    0
+                };
+                state.kept += 1;
             }
-            let expired = opts.deadline.is_some_and(|d| Instant::now() >= d);
-            if opts.read_values
-                && !expired
+            if state.opts.read_values
+                && !collapse_wrapper
+                && state.opts.deadline.is_none_or(|d| Instant::now() < d)
                 && uia::reads_value(control_type, is_password, under_password)
                 && let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
                 && let Ok(v) = p.CurrentValue()
             {
                 out.value = Some(uia::clip_value(&v.to_string()));
             }
-            if !expired
-                && depth < opts.max_depth
-                && *visited < MAX_NODES
+            let skip_children = !state.save_live
+                && state.opts.outline
+                && uia::outline_skip_children(control_type, &out.aria_role, is_dlg_hint, under_dialog);
+            if !is_password
+                && !skip_children
                 && let Ok(children) = e.GetCachedChildren()
             {
+                let effective_max_depth = if !state.save_live && state.opts.outline {
+                    MAX_DEPTH
+                } else {
+                    state.opts.max_depth
+                };
                 let n = children.Length().unwrap_or(0);
-                for i in 0..n {
-                    if *visited >= MAX_NODES || opts.deadline.is_some_and(|d| Instant::now() >= d) {
-                        break;
+                if n > 0 && depth >= effective_max_depth {
+                    if !state.save_live && (state.opts.outline || effective_max_depth == MAX_DEPTH) {
+                        state.truncated = true;
                     }
-                    if let Ok(c) = children.GetElement(i) {
-                        let child =
-                            self.read_node(&c, under_password || is_password, depth + 1, opts, save_live, visited)?;
-                        out.children.push(child);
+                } else if n > 0 {
+                    let child_under_dialog = under_dialog || uia::is_dialog(&out);
+                    for i in 0..n {
+                        if state.kept >= state.max_kept || state.scanned >= state.max_scanned {
+                            state.truncated = true;
+                            break;
+                        }
+                        if state.walk_deadline.is_some_and(|d| Instant::now() >= d) {
+                            state.truncated = true;
+                            state.timed_out = true;
+                            break;
+                        }
+                        if let Ok(c) = children.GetElement(i) {
+                            let child_nodes = self.read_node(
+                                &c,
+                                under_password || is_password,
+                                child_under_dialog,
+                                depth + 1,
+                                state,
+                            )?;
+                            out.children.extend(child_nodes);
+                        }
                     }
                 }
             }
-            Ok(out)
+            Ok(if collapse_wrapper { out.children } else { vec![out] })
         }
     }
 
@@ -195,7 +290,7 @@ impl WinAx {
         frame: [u32; 2],
         opts: TreeOptions,
         save_live: bool,
-    ) -> Result<Vec<AxNode>, String> {
+    ) -> Result<TreeRead, String> {
         let opts = TreeOptions {
             // A filtered query reads one level past its depth cap so the
             // core sees the cut children and reports `truncated`; the
@@ -223,10 +318,33 @@ impl WinAx {
             .map(|(hwnd, _)| (hwnd, probe::class_name(probe::hwnd(hwnd))))
             .collect();
         let classes: Vec<(isize, &str)> = classes.iter().map(|(h, c)| (*h, c.as_str())).collect();
-        let mut visited = 0usize;
+        let max_kept = if save_live || !opts.outline {
+            MAX_NODES
+        } else {
+            MAX_OUTLINE_NODES
+        };
+        let max_scanned = if save_live { MAX_NODES } else { MAX_SCAN_NODES };
+        let mut state = WalkState {
+            opts,
+            save_live,
+            region,
+            kept: 0,
+            scanned: 0,
+            max_kept,
+            max_scanned,
+            walk_deadline: opts.deadline,
+            truncated: false,
+            timed_out: false,
+        };
         let mut roots = Vec::new();
         for hwnd in winlist::ax_windows(&classes) {
-            if visited >= MAX_NODES || opts.deadline.is_some_and(|d| Instant::now() >= d) {
+            if state.kept >= state.max_kept || state.scanned >= state.max_scanned {
+                state.truncated = true;
+                break;
+            }
+            if state.opts.deadline.is_some_and(|d| Instant::now() >= d) {
+                state.truncated = true;
+                state.timed_out = true;
                 break;
             }
             // A Store app is read from its CoreWindow: the frame around it
@@ -240,16 +358,26 @@ impl WinAx {
                 Ok(r) => r,
                 Err(_) => continue, // closed between the list and the read
             };
-            let mut e = self.read_node(&root, false, 0, opts, save_live, &mut visited)?;
-            map_rects(&mut e, region, frame);
-            roots.push(e);
+            let after_build = Instant::now();
+            if state.opts.deadline.is_some_and(|md| after_build >= md) {
+                state.timed_out = true;
+            }
+            state.walk_deadline = uia::walk_deadline_after_build(state.opts.deadline, after_build);
+            for mut e in self.read_node(&root, false, false, 0, &mut state)? {
+                map_rects(&mut e, region, frame);
+                roots.push(e);
+            }
         }
         let start = probe::memo_start_time();
         let nodes = roots.iter().map(|e| uia::to_ax(e, &start)).collect();
         if save_live {
             self.last = roots;
         }
-        Ok(nodes)
+        Ok(TreeRead {
+            nodes,
+            truncated: state.truncated,
+            timed_out: state.timed_out,
+        })
     }
 
     fn patterns(e: &IUIAutomationElement) -> Patterns {
@@ -294,8 +422,10 @@ impl Accessibility for WinAx {
             read_values: true,
             max_depth: MAX_DEPTH,
             deadline: None,
+            outline: false,
+            only_visible: false,
         };
-        self.read_tree(target, region, frame, opts, true)
+        Ok(self.read_tree(target, region, frame, opts, true)?.nodes)
     }
 
     fn tree_with_options(
@@ -304,7 +434,7 @@ impl Accessibility for WinAx {
         region: [f64; 4],
         frame: [u32; 2],
         options: TreeOptions,
-    ) -> Result<Vec<AxNode>, String> {
+    ) -> Result<TreeRead, String> {
         self.read_tree(target, region, frame, options, false)
     }
 
