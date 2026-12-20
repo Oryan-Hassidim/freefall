@@ -220,7 +220,7 @@ How to answer:
 """
 
 QUERY_PROMPT = """
-Accessibility query (query_ui): the client walks the app's accessibility tree natively and filters it before sending, so most turns list only matching elements, with no screenshot and no image tokens. Exact roles, names and @X,Y centres; best for native apps, forms, controls, headings and text. Cold tree on a huge page can take ~1s or more while the tree is built (cold); repeated queries in the same turn reuse the cached tree (tens of ms). Headers show match count, elapsed time and whether it was truncated. If matches answer the task, say then done; do not request a screenshot to confirm what the tree already told you.
+Accessibility query (query_ui): the client walks the app's accessibility tree natively and filters it before sending, so most turns list only matching elements, with no screenshot and no image tokens. Exact roles, names and @X,Y centres; best for native apps, forms, controls, headings and text. Cold tree on a huge page can take ~1s or more while the tree is built (cold); repeated queries in the same turn reuse the cached tree (tens of ms). Headers show match count, elapsed time and whether it was truncated. Tree findings are authoritative: exact text from the app, more reliable than reading a screenshot. If matches answer the task, say then done. Request a screenshot only when the tree cannot answer (visual fact, canvas, sparse/truncated results); never overwrite a correct tree answer with something read off an image.
 query_ui roles=button,field text="search"  (roles/text optional; all=non-interactive too; max=N caps)
 query_ui outline  (semantic skeleton; heading depth indent shows level, first-level sections are least indented headings after title, not the first rows of a flat roles=heading list; including below the fold: landmarks, headings, named sections; start here on a large page, then drill in; if truncated/nearly empty do not repeat it)
 query_ui within="Contents" roles=link  (inside a named outline section; do not invent names)
@@ -431,8 +431,9 @@ def build_context(
         )
     if observation == "query":
         lines.append(
-            "If the query matches above already answer the task, emit done now; "
-            "do not request a confirmation screenshot."
+            "Trust the query findings above: exact tree text outranks image reading. "
+            "If they already answer the task, emit done now; screenshot only for "
+            "a visual fact the tree cannot answer."
         )
     lines.append(f"Turn {turn} of {max_turns}. Reply with command lines only.")
     return "\n".join(lines)

@@ -382,10 +382,10 @@ fn run_outline(
     let mut truncated = false;
     let mut timed_out = false;
     let mut visited = 0usize;
-    // (node, semantic depth, dialog text, inside navigation/banner/footer/aside)
-    let mut stack: Vec<(&AxNode, u32, Option<String>, bool)> =
-        roots.iter().rev().map(|n| (*n, 0, None, false)).collect();
-    while let Some((n, depth, dialog, in_aux)) = stack.pop() {
+    // (node, semantic depth, heading base depth, dialog text, inside navigation/banner/footer/aside)
+    let mut stack: Vec<(&AxNode, u32, u32, Option<String>, bool)> =
+        roots.iter().rev().map(|n| (*n, 0, 0, None, false)).collect();
+    while let Some((n, depth, heading_base, dialog, in_aux)) = stack.pop() {
         visited += 1;
         if visited > MAX_VISITED_OUTLINE {
             truncated = true;
@@ -402,6 +402,15 @@ fn run_outline(
         let name = node_name(n);
         let semantic = is_outline_semantic(n, name.as_deref());
         let child_depth = if semantic { depth + 1 } else { depth };
+        // Track landmark/root depth separately from intermediate `region`/`group`
+        // wrappers so leveled headings (`[h1]`..`[h6]`) never double-indent
+        // inside `<section>` wrappers (e.g. `[h2]` appearing deeper than its
+        // own child `region` subsection).
+        let child_heading_base = if semantic && !matches!(n.role.as_str(), "region" | "group" | "list" | "heading") {
+            heading_base + 1
+        } else {
+            heading_base
+        };
         let child_aux = if n.role == "main" {
             false
         } else {
@@ -425,7 +434,7 @@ fn run_outline(
                     .and_then(|s| s.strip_prefix("[h"))
                     .and_then(|r| r.split_once(']'))
                     .and_then(|(num, _)| num.parse::<u32>().ok())
-                    .map(|lvl| depth + lvl.saturating_sub(1))
+                    .map(|lvl| heading_base + lvl.saturating_sub(1))
                     .unwrap_or(depth)
             } else {
                 depth
@@ -458,7 +467,7 @@ fn run_outline(
                 .iter()
                 .rev()
                 .filter(|c| !c.children.is_empty() || is_outline_semantic(c, node_name(c).as_deref()))
-                .map(|c| (c, child_depth, child_dialog.clone(), child_aux)),
+                .map(|c| (c, child_depth, child_heading_base, child_dialog.clone(), child_aux)),
         );
     }
     if Instant::now() >= deadline {
@@ -472,8 +481,17 @@ fn run_outline(
     // cut short is a timeout, not an outline: recommend vision rather than
     // letting the planner loop on an empty map. A partial outline that did
     // reach content stays usable, honestly marked truncated.
-    if matches.len() > max_results {
-        truncated = true;
+    let was_over_cap = matches.len() > max_results;
+    let has_top_headings = matches
+        .iter()
+        .zip(&match_aux)
+        .filter(|(m, aux)| m.role == "heading" && !**aux && matches!(heading_level(m), Some(1 | 2)))
+        .count()
+        >= 4;
+    if was_over_cap || (truncated && has_top_headings) {
+        if was_over_cap {
+            truncated = true;
+        }
         // Prioritize content-bearing skeleton nodes and main-content top-level
         // headings ([h1]/[h2]) over sidebar/nav headings, deeper sub-headings,
         // and chrome/landmark repetition, preserving document order within tiers.
@@ -493,25 +511,33 @@ fn run_outline(
             .enumerate()
             .map(|(i, (m, aux))| (i, m, aux))
             .collect();
-        // Avoid lopsided outlines that include a few [h3]+ sub-headings from
-        // only the first section while omitting the rest: when top-level
-        // headings already populate the skeleton and [h3]+ would be cut off,
-        // drop the partial deeper heading level (truncated stays true).
+        // Avoid lopsided outlines that pad leftover slots with sidebar
+        // headings, a slice of Section 1's [h3]+ sub-headings, or their
+        // `<section>`/`region`/`group` wrappers while omitting later sections:
+        // when top-level main headings already populate the skeleton and deeper
+        // tiers would be cut off, stop cleanly at tiers 0..2 (window, document,
+        // main, main h1/h2 headings, and major landmarks/tables).
         let top_headings = indexed
             .iter()
             .filter(|(_, m, aux)| m.role == "heading" && !aux && matches!(heading_level(m), Some(1 | 2)))
             .count();
         let higher_count = indexed.iter().filter(|(_, m, aux)| tier(m, *aux) < 3).count();
-        let deep_headings = indexed
-            .iter()
-            .filter(|(_, m, aux)| m.role == "heading" && !aux && heading_level(m).is_some_and(|l| l >= 3))
-            .count();
-        if top_headings >= 4 && higher_count + deep_headings > max_results {
-            indexed.retain(|(_, m, aux)| !(m.role == "heading" && !aux && heading_level(m).is_some_and(|l| l >= 3)));
+        if top_headings >= 4 && higher_count <= max_results {
+            indexed.retain(|(_, m, aux)| tier(m, *aux) < 3);
+        } else {
+            let deep_headings = indexed
+                .iter()
+                .filter(|(_, m, aux)| m.role == "heading" && !aux && heading_level(m).is_some_and(|l| l >= 3))
+                .count();
+            if top_headings >= 4 && higher_count + deep_headings > max_results {
+                indexed.retain(|(_, m, aux)| !(m.role == "heading" && !aux && heading_level(m).is_some_and(|l| l >= 3)));
+            }
+            if indexed.len() > max_results {
+                indexed.sort_by_key(|(i, m, aux)| (tier(m, *aux), *i));
+                indexed.truncate(max_results);
+                indexed.sort_by_key(|(i, _, _)| *i);
+            }
         }
-        indexed.sort_by_key(|(i, m, aux)| (tier(m, *aux), *i));
-        indexed.truncate(max_results);
-        indexed.sort_by_key(|(i, _, _)| *i);
         matches = indexed.into_iter().map(|(_, m, _)| m).collect();
         for (i, m) in matches.iter_mut().enumerate() {
             m.id = i as u32 + 1;
@@ -1511,5 +1537,73 @@ mod tests {
 
         q.roles = Some(Vec::new());
         assert!(!is_structure_only(&q));
+    }
+
+    #[test]
+    fn outline_drops_section_region_wrappers_and_keeps_clean_heading_depths_when_capped() {
+        // Real Wikipedia wraps every <h2> and <h3> inside a named <section>
+        // (role="region") and has a sidebar navigation with [h2] Contents.
+        // Without dropping tier >= 3 when tiers 0..2 already form a complete
+        // h1/h2 skeleton, Section 1's [h3] region wrappers pad slots #18..#31
+        // and push [h2] Scientific career / [h2] Legacy past Brain's cap=35.
+        let mut doc = node("document", "Albert Einstein - Wikipedia", [0, 80, 1280, 720]);
+        let mut nav_contents = node("navigation", "Contents", [0, 100, 200, 500]);
+        nav_contents
+            .children
+            .push(node("heading", "[h2] Contents", [10, 110, 150, 24]));
+        let mut main = node("main", "", [220, 100, 1000, 600]);
+        main.children
+            .push(node("heading", "[h1] Albert Einstein", [240, 120, 400, 40]));
+
+        let mut article_group = node("group", "Albert Einstein", [240, 160, 900, 5000]);
+        let mut sec1 = node("region", "Life and career", [240, 200, 900, 2000]);
+        sec1.children
+            .push(node("heading", "[h2] Life and career", [240, 200, 400, 30]));
+        for i in 1..=15 {
+            let mut sub = node("region", &format!("Subsection {i}"), [240, 240 + i * 30, 900, 100]);
+            sub.children
+                .push(node("heading", &format!("[h3] Subsection {i}"), [240, 240 + i * 30, 400, 24]));
+            sec1.children.push(sub);
+        }
+        let mut sec2 = node("region", "Scientific career", [240, 2200, 900, 1000]);
+        sec2.children
+            .push(node("heading", "[h2] Scientific career", [240, 2200, 400, 30]));
+        let mut sec3 = node("region", "Legacy", [240, 3200, 900, 1000]);
+        sec3.children
+            .push(node("heading", "[h2] Legacy", [240, 3200, 400, 30]));
+        article_group.children = vec![sec1, sec2, sec3];
+        main.children.push(article_group);
+        doc.children = vec![nav_contents, main];
+        let mut root = node("window", "Albert Einstein - Wikipedia - Microsoft Edge", [0, 0, 1280, 800]);
+        root.children.push(doc);
+
+        let mut q = query();
+        q.outline = Some(true);
+        q.max_results = Some(40);
+        let out = run(&[root], &q);
+        assert!(out.truncated);
+        let names: Vec<&str> = out.matches.iter().filter_map(|m| m.name.as_deref()).collect();
+        assert!(!names.contains(&"[h2] Contents"), "sidebar heading dropped: {names:?}");
+        assert!(
+            !out.matches.iter().any(|m| m.role == "region"),
+            "partial section/region wrappers must not pad capped outline: {names:?}"
+        );
+        let pos = |needle: &str| names.iter().position(|n| *n == needle).unwrap();
+        let h1 = pos("[h1] Albert Einstein");
+        let h2_life = pos("[h2] Life and career");
+        let h2_sci = pos("[h2] Scientific career");
+        let h2_leg = pos("[h2] Legacy");
+        assert_eq!((h2_life, h2_sci, h2_leg), (h1 + 1, h1 + 2, h1 + 3), "h2s adjacent: {names:?}");
+
+        let depth_of = |needle: &str| {
+            out.matches
+                .iter()
+                .find(|m| m.name.as_deref() == Some(needle))
+                .and_then(|m| m.depth)
+                .unwrap()
+        };
+        assert_eq!(depth_of("[h2] Life and career"), depth_of("[h1] Albert Einstein") + 1);
+        assert_eq!(depth_of("[h2] Scientific career"), depth_of("[h2] Life and career"));
+        assert_eq!(depth_of("[h2] Legacy"), depth_of("[h2] Life and career"));
     }
 }

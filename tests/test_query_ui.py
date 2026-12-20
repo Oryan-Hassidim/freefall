@@ -244,26 +244,25 @@ def test_planner_query_ui_line_narrows_next_turn_and_screenshot_line_forces_visi
     assert seen_filters[1] == {"roles": ["field"], "text_contains": "search"}
 
 
-def test_confirmation_screenshot_bounced_once_when_findings_exist():
+def test_confirmation_screenshot_allowed_with_trust_guidance():
     # Narrow-window Einstein: correct answer from the tree, then a
-    # screenshot "to verify" overwrote it with wrong headings. One
-    # confirmation screenshot is bounced when findings exist; asking
-    # again still gets vision.
+    # screenshot "to verify" overwrote it with wrong headings. The fix
+    # is guidance, never denial: the screenshot is granted at once,
+    # with feedback that tree findings outrank image reading.
     async def query_ui(filt):
         return result()
 
     script = [
-        'screenshot "verify the birth year"\n',
         'screenshot "verify the birth year"\n',
         'done "ok"\n',
     ]
     brain, provider = make_brain(script, query_ui)
     out = asyncio.run(brain.run("report the birth year"))
     assert out.status == "done"
-    assert [c["images"] for c in provider.calls] == [0, 0, 1]
+    assert [c["images"] for c in provider.calls] == [0, 1]
     ctx = provider.calls[1]["messages"][1].content
-    assert "do not verify them with a screenshot" in ctx
-
+    assert "Trust the query findings above" in ctx
+    assert "never" in ctx and "overwrite a tree answer" in ctx
 
 def test_text_only_click_into_field_names_focus_for_typing():
     # The gate's hit test uses the query matches on a text-only turn: a
@@ -441,7 +440,8 @@ def test_query_prompt_explains_costs_and_tradeoff():
         "can take ~1s or more while the tree is built (cold)",
         "repeated queries in the same turn reuse the cached tree",
         "match count, elapsed time and whether it was truncated",
-        "do not request a screenshot to confirm what the tree already told you",
+        "Tree findings are authoritative",
+        "never overwrite a correct tree answer with something read off an image",
         "better for canvas, images, games, custom-drawn UI, layout, colour or visual state",
     ):
         assert phrase in QUERY_PROMPT
@@ -527,7 +527,7 @@ def test_outline_keeps_below_fold_headings():
 
 
 def test_prompt_says_finish_from_tree_without_screenshot():
-    assert "do not request a screenshot to confirm" in QUERY_PROMPT
+    assert "Tree findings are authoritative" in QUERY_PROMPT
     assert "Do not stack redundant queries" in QUERY_PROMPT
 
 

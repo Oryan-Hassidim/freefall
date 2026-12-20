@@ -473,7 +473,18 @@ def _labeled_query_lines(groups: list[tuple[dict, dict]], space: str, cap: int =
             **res,
             "elements": [{**el, "id": offset + i + 1} for i, el in enumerate(res.get("elements") or [])],
         }
-        rendered.append((query_header(res, label), query_lines(renumbered, space)))
+        lines = query_lines(renumbered, space)
+        # Weak planners pick h3 subsections when asked for first sections.
+        # State the h2 tier deterministically, in order, above the lines.
+        h2 = [
+            str(el.get("name"))[5:]
+            for el in res.get("elements") or []
+            if el.get("role") == "heading" and str(el.get("name") or "").startswith("[h2] ")
+        ]
+        h2 = [n for n in h2 if n.lower() != "contents"]
+        if h2:
+            lines = ["Top-level sections (h2, in order): " + "; ".join(h2[:12]), *lines]
+        rendered.append((query_header(res, label), lines))
         offset += len(res.get("elements") or [])
     if not rendered:
         return []
@@ -502,7 +513,11 @@ def _findings_digest(groups: list[tuple[dict, dict]], current_sigs: set[str]) ->
         if targeted and not filt:
             continue  # default chrome dump, superseded by targeted queries
         names: list[str] = []
-        for el in res.get("elements") or []:
+        elements = sorted(
+            res.get("elements") or [],
+            key=lambda el: 0 if str(el.get("name") or "").startswith("[h2] ") else 1,
+        )
+        for el in elements:
             for v in (el.get("name"), el.get("value")):
                 if v and len(v) <= 60:
                     tagged = f"{el.get('role')}:{v}"
@@ -597,7 +612,6 @@ class Brain:
         self._query_filters: list[dict] = []  # planner's targeted filters for next turn (queued, max 3)
         self._query_history: dict[str, int] = {}
         self._force_screenshot = False  # planner asked for a visual turn
-        self._verify_screenshot_denied = False  # one confirmation screenshot bounced
         self._query_groups: list[tuple[dict, dict]] = []  # usable (filter, result) pairs this turn
         self._carried_query_groups: list[tuple[dict, dict]] = []  # earlier distinct results, same screen
         self._query_matches: list[dict] = []  # this turn's query matches, for the gate's hit test
@@ -1534,29 +1548,18 @@ class Brain:
                 assessment.cancel()
             timing.dispatched_t = self.clock.now()
             if cmd.verb == "screenshot":
-                reason = str(cmd.args.get("reason") or "").lower()
-                if (
-                    not self._verify_screenshot_denied
-                    and self._carried_query_groups
-                    and any(w in reason for w in ("verify", "confirm", "double-check", "double check"))
-                ):
-                    # Narrow-window Einstein: the planner already had the
-                    # correct answer from the tree, asked for a screenshot
-                    # to verify it, then overwrote correct headings with
-                    # wrong ones read off the image. Bounce one
-                    # confirmation screenshot when query findings exist;
-                    # a second request still goes through.
-                    self._verify_screenshot_denied = True
-                    timing.extra["verdict"] = "deny"
-                    self.confirmed.append(f"{cmd.as_written} (skipped: confirmation screenshot)")
+                if self._carried_query_groups:
+                    # Guidance, never a denial: the planner may always
+                    # look. But tree findings are authoritative text;
+                    # a screenshot must not overwrite a correct tree
+                    # answer with a misreading of the image.
                     self.feedback.append(
-                        "The query findings above already answer this; do not verify "
-                        "them with a screenshot. Say the answer and done now, or query "
-                        "the specific missing fact. Ask again only if a visual fact "
-                        "is genuinely missing."
+                        "Trust the query findings above: they are exact text "
+                        "from the accessibility tree and outrank anything "
+                        "read off a screenshot. Use the screenshot only for "
+                        "a visual fact the tree cannot answer, and never "
+                        "overwrite a tree answer with an image reading."
                     )
-                    self._finish_timing(timing)
-                    return
                 self._force_screenshot = True
                 self._query_filters = []
                 timing.extra["verdict"] = "allow"
