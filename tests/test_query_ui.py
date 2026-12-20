@@ -418,7 +418,7 @@ def test_query_prompt_explains_costs_and_tradeoff():
         "best for native apps, forms, controls, headings and text",
         "including below the fold",
         "can take ~1s or more while the tree is built (cold)",
-        "warm queries usually take tens of ms",
+        "repeated queries in the same turn reuse the cached tree",
         "match count, elapsed time and whether it was truncated",
         "do not request a screenshot to confirm what the tree already told you",
         "better for canvas, images, games, custom-drawn UI, layout, colour or visual state",
@@ -525,3 +525,16 @@ def test_text_only_prompt_no_fresh_screenshot_promise():
     lines = ctx.splitlines()
     assert "emit done now" in lines[-2]
     assert lines[-1].startswith("Turn 2 of 6")
+
+
+def test_heading_roles_default_non_interactive_and_below_fold():
+    from freefall.elements import normalize_query_filter
+    f = normalize_query_filter({"roles": ["heading"]})
+    assert f["only_interactive"] is False
+    assert f["only_visible"] is False
+
+def test_screenshot_long_reason_truncated_not_rejected():
+    from freefall.commands import parse_line
+    reason = "x" * 200
+    cmd = parse_line(f'screenshot "{reason}"', width=1920, height=1080)
+    assert cmd is not None and len(cmd.args["reason"]) == 120

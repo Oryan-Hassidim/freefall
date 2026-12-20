@@ -223,6 +223,9 @@ fn find_within<'a>(roots: &[&'a AxNode], needle: &str, binding: TargetBinding) -
         if n.secure || n.owner != Some(binding) {
             continue;
         }
+        if n.children.is_empty() {
+            continue;
+        }
         if let Some(name) = node_name(n) {
             let lower = name.to_lowercase();
             let rank = if lower == needle {
@@ -324,7 +327,7 @@ fn run_outline(
             dialog.clone()
         };
         if semantic {
-            if matches.len() >= max_results {
+            if matches.len() >= max_results.saturating_mul(4) {
                 truncated = true;
                 break;
             }
@@ -370,6 +373,23 @@ fn run_outline(
     // cut short is a timeout, not an outline: recommend vision rather than
     // letting the planner loop on an empty map. A partial outline that did
     // reach content stays usable, honestly marked truncated.
+    if matches.len() > max_results {
+        truncated = true;
+        // Prioritize content-bearing skeleton nodes over chrome/landmark
+        // repetition when capped, preserving document order within tiers.
+        let tier = |r: &str| match r {
+            "window" | "document" | "main" => 0,
+            "heading" | "table" => 1,
+            "navigation" | "form" | "search" => 2,
+            _ => 3,
+        };
+        let mut indexed: Vec<(usize, AxQueryElement)> = matches.into_iter().enumerate().collect();
+        indexed.sort_by_key(|(i, m)| (tier(&m.role), *i));
+        indexed.truncate(max_results);
+        indexed.sort_by_key(|(i, _)| *i);
+        matches = indexed.into_iter().map(|(_, m)| m).collect();
+        for (i, m) in matches.iter_mut().enumerate() { m.id = i as u32 + 1; }
+    }
     let contentless = matches.iter().all(|m| matches!(m.role.as_str(), "window" | "document"));
     let error = if matches.is_empty() {
         Some(if timed_out { "ax_timeout" } else { "ax_unavailable" }.to_string())
