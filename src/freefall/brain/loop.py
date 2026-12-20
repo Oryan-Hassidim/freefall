@@ -554,6 +554,7 @@ class Brain:
         self._query_history: dict[str, int] = {}
         self._force_screenshot = False  # planner asked for a visual turn
         self._query_groups: list[tuple[dict, dict]] = []  # usable (filter, result) pairs this turn
+        self._carried_query_groups: list[tuple[dict, dict]] = []  # earlier distinct results, same screen
         self._query_matches: list[dict] = []  # this turn's query matches, for the gate's hit test
         # Where the pointer and keyboard focus will be once the lines assessed
         # so far have run (safety gate targets, `_plan`), and where the
@@ -1517,8 +1518,21 @@ class Brain:
                         "That exact query already ran; its results are above. "
                         "Do not repeat it: say the answer and done, act, or query something different."
                     )
+                total_queries = sum(self._query_history.values())
+                if total_queries >= 9:
+                    self.feedback.append(
+                        "Query budget reached. Next turn gets a screenshot; "
+                        "finish from what you have or use the screenshot."
+                    )
+                    self._force_screenshot = True
+                elif total_queries >= 6:
+                    self.feedback.append(
+                        "You have run many queries. If the results above answer the task, "
+                        "say the answer and done now. Otherwise write screenshot with a reason."
+                    )
                 self._query_filters.append(filt)
-                self._force_screenshot = False
+                if total_queries < 9:
+                    self._force_screenshot = False
                 timing.extra["verdict"] = "allow"
                 self.confirmed.append(f"{cmd.as_written} (ok)")
             self._finish_timing(timing)
@@ -2305,6 +2319,13 @@ class Brain:
                     if errors and not text_only:
                         query_result["error"] = errors[0]
                     self._query_groups = usable
+                    carried_sigs = {repr(sorted(f.items())) for f, _r in self._carried_query_groups}
+                    for filt, res in usable:
+                        sig = repr(sorted(filt.items()))
+                        if sig not in carried_sigs and res.get("elements"):
+                            self._carried_query_groups.append((filt, res))
+                            carried_sigs.add(sig)
+                    self._carried_query_groups = self._carried_query_groups[-4:]
                     self._metrics["queries"] += len(results)
                     self._metrics["query_elapsed_ms"] += query_result["elapsed_ms"]
                     if not text_only:
@@ -2412,6 +2433,24 @@ class Brain:
             space=self.space,
             elements=(
                 _labeled_query_lines(self._query_groups, self.space)
+                + (
+                    ["Earlier query matches (same screen, unchanged):"]
+                    + _labeled_query_lines(
+                        [
+                            (f, r)
+                            for f, r in self._carried_query_groups
+                            if repr(sorted(f.items()))
+                            not in {repr(sorted(cf.items())) for cf, _cr in self._query_groups}
+                        ],
+                        self.space,
+                    )[:40]
+                    if any(
+                        repr(sorted(f.items()))
+                        not in {repr(sorted(cf.items())) for cf, _cr in self._query_groups}
+                        for f, _r in self._carried_query_groups
+                    )
+                    else []
+                )
                 if text_only
                 else table.lines(self.space)
                 if table
