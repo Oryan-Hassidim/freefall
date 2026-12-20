@@ -25,17 +25,17 @@ use windows::Win32::UI::Accessibility::{
     ExpandCollapseState_PartiallyExpanded, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
     IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
     IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
-    ToggleState_Indeterminate, ToggleState_Off, ToggleState_On, TreeScope_Subtree, UIA_AriaRolePropertyId,
-    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId,
-    UIA_CustomControlTypeId, UIA_DataGridControlTypeId, UIA_ExpandCollapseExpandCollapseStatePropertyId,
-    UIA_ExpandCollapsePatternId, UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_HelpTextPropertyId,
-    UIA_InvokePatternId, UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId,
-    UIA_LegacyIAccessiblePatternId, UIA_ListControlTypeId, UIA_NamePropertyId, UIA_PROPERTY_ID, UIA_PaneControlTypeId,
-    UIA_ProcessIdPropertyId, UIA_ProgressBarControlTypeId, UIA_ScrollBarControlTypeId,
-    UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_SeparatorControlTypeId,
-    UIA_TableControlTypeId, UIA_ThumbControlTypeId, UIA_TitleBarControlTypeId, UIA_TogglePatternId,
-    UIA_ToggleToggleStatePropertyId, UIA_ToolTipControlTypeId, UIA_TreeControlTypeId, UIA_ValuePatternId,
-    UIA_WindowIsModalPropertyId,
+    ToggleState_Indeterminate, ToggleState_Off, ToggleState_On, TreeScope_Subtree, UIA_AriaPropertiesPropertyId,
+    UIA_AriaRolePropertyId, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId,
+    UIA_ControlTypePropertyId, UIA_CustomControlTypeId, UIA_DataGridControlTypeId,
+    UIA_ExpandCollapseExpandCollapseStatePropertyId, UIA_ExpandCollapsePatternId, UIA_GroupControlTypeId,
+    UIA_HasKeyboardFocusPropertyId, UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsDialogPropertyId,
+    UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_ListControlTypeId,
+    UIA_NamePropertyId, UIA_PROPERTY_ID, UIA_PaneControlTypeId, UIA_ProcessIdPropertyId, UIA_ProgressBarControlTypeId,
+    UIA_ScrollBarControlTypeId, UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId,
+    UIA_SeparatorControlTypeId, UIA_TableControlTypeId, UIA_ThumbControlTypeId, UIA_TitleBarControlTypeId,
+    UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId, UIA_ToolTipControlTypeId, UIA_TreeControlTypeId,
+    UIA_ValuePatternId, UIA_WindowIsModalPropertyId,
 };
 use windows::core::BSTR;
 
@@ -61,6 +61,7 @@ const _: () = {
     assert!(UIA_ToggleToggleStatePropertyId.0 == property::TOGGLE_STATE);
     assert!(UIA_IsDialogPropertyId.0 == property::IS_DIALOG);
     assert!(UIA_AriaRolePropertyId.0 == property::ARIA_ROLE);
+    assert!(UIA_AriaPropertiesPropertyId.0 == property::ARIA_PROPERTIES);
     assert!(ToggleState_Off.0 == toggle_state::OFF);
     assert!(ToggleState_On.0 == toggle_state::ON);
     assert!(ToggleState_Indeterminate.0 == toggle_state::INDETERMINATE);
@@ -246,6 +247,7 @@ impl WinAx {
                 is_dialog,
                 is_modal,
                 aria_role,
+                aria_properties: cached_string(e, property::ARIA_PROPERTIES),
                 // Screen rect for now; mapped to frame pixels by `read_tree`.
                 rect,
                 ..Default::default()
