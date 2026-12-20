@@ -597,6 +597,7 @@ class Brain:
         self._query_filters: list[dict] = []  # planner's targeted filters for next turn (queued, max 3)
         self._query_history: dict[str, int] = {}
         self._force_screenshot = False  # planner asked for a visual turn
+        self._verify_screenshot_denied = False  # one confirmation screenshot bounced
         self._query_groups: list[tuple[dict, dict]] = []  # usable (filter, result) pairs this turn
         self._carried_query_groups: list[tuple[dict, dict]] = []  # earlier distinct results, same screen
         self._query_matches: list[dict] = []  # this turn's query matches, for the gate's hit test
@@ -1533,6 +1534,29 @@ class Brain:
                 assessment.cancel()
             timing.dispatched_t = self.clock.now()
             if cmd.verb == "screenshot":
+                reason = str(cmd.args.get("reason") or "").lower()
+                if (
+                    not self._verify_screenshot_denied
+                    and self._carried_query_groups
+                    and any(w in reason for w in ("verify", "confirm", "double-check", "double check"))
+                ):
+                    # Narrow-window Einstein: the planner already had the
+                    # correct answer from the tree, asked for a screenshot
+                    # to verify it, then overwrote correct headings with
+                    # wrong ones read off the image. Bounce one
+                    # confirmation screenshot when query findings exist;
+                    # a second request still goes through.
+                    self._verify_screenshot_denied = True
+                    timing.extra["verdict"] = "deny"
+                    self.confirmed.append(f"{cmd.as_written} (skipped: confirmation screenshot)")
+                    self.feedback.append(
+                        "The query findings above already answer this; do not verify "
+                        "them with a screenshot. Say the answer and done now, or query "
+                        "the specific missing fact. Ask again only if a visual fact "
+                        "is genuinely missing."
+                    )
+                    self._finish_timing(timing)
+                    return
                 self._force_screenshot = True
                 self._query_filters = []
                 timing.extra["verdict"] = "allow"

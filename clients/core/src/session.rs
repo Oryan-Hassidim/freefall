@@ -243,6 +243,7 @@ impl<T: Transport> Client<T> {
                     deadline: Some(materialize_deadline),
                     outline,
                     only_visible: !outline && q.only_visible.unwrap_or(true),
+                    structure_only: crate::query::is_structure_only(q),
                 };
                 let mut outcome = None;
                 for attempt in 0..2 {
@@ -464,7 +465,7 @@ impl<T: Transport> Client<T> {
     }
 
     fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
-        let tree = self.b.ax.tree(target, region, size)?;
+        let tree = self.b.ax.tree_for_table(target, region, size)?;
         let (elements, truncated) = privacy::element_table(&tree, target, size);
         if self.last_table.as_ref() == Some(&(elements.clone(), size))
             && let Some((table, _)) = self.tables.back()
@@ -560,7 +561,7 @@ impl<T: Transport> Client<T> {
                 } else {
                     let (elements, frame) = match (self.binding(), self.frames.back().map(|(_, m)| *m)) {
                         (Some(target), Some(m)) => {
-                            let tree = self.b.ax.tree(target, m.region, m.frame)?;
+                            let tree = self.b.ax.tree_for_table(target, m.region, m.frame)?;
                             (privacy::element_table(&tree, target, m.frame).0, Some(m.frame))
                         }
                         _ => (Vec::new(), None),

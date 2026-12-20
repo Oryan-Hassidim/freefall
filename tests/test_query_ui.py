@@ -244,6 +244,27 @@ def test_planner_query_ui_line_narrows_next_turn_and_screenshot_line_forces_visi
     assert seen_filters[1] == {"roles": ["field"], "text_contains": "search"}
 
 
+def test_confirmation_screenshot_bounced_once_when_findings_exist():
+    # Narrow-window Einstein: correct answer from the tree, then a
+    # screenshot "to verify" overwrote it with wrong headings. One
+    # confirmation screenshot is bounced when findings exist; asking
+    # again still gets vision.
+    async def query_ui(filt):
+        return result()
+
+    script = [
+        'screenshot "verify the birth year"\n',
+        'screenshot "verify the birth year"\n',
+        'done "ok"\n',
+    ]
+    brain, provider = make_brain(script, query_ui)
+    out = asyncio.run(brain.run("report the birth year"))
+    assert out.status == "done"
+    assert [c["images"] for c in provider.calls] == [0, 0, 1]
+    ctx = provider.calls[1]["messages"][1].content
+    assert "do not verify them with a screenshot" in ctx
+
+
 def test_text_only_click_into_field_names_focus_for_typing():
     # The gate's hit test uses the query matches on a text-only turn: a
     # click into a field names the focus, so spaced typing after it does

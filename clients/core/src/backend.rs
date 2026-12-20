@@ -62,6 +62,10 @@ pub struct TreeOptions {
     /// Normal filtered query asking only for elements inside the frame
     /// (ignored when `outline` is true).
     pub only_visible: bool,
+    /// Query asks only for structural/semantic roles (e.g. `roles=["heading"]`
+    /// without `within`) that a visible+structure cache already holds in full,
+    /// even when `only_visible` is false.
+    pub structure_only: bool,
 }
 
 /// Result of a bounded accessibility tree read (`tree_with_options`).
@@ -80,6 +84,13 @@ pub trait Accessibility {
     /// that shows `region` at `frame` size. Reads only that process.
     /// Windows: UI Automation. Linux: AT-SPI.
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String>;
+    /// Read the bound target's accessibility tree for building an element table
+    /// (no live action handles needed). Defaults to `tree`; backends with a
+    /// superset tree cache can reuse and populate that cache here so periodic
+    /// captures do not trigger redundant OS tree builds.
+    fn tree_for_table(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
+        self.tree(target, region, frame)
+    }
     /// Bounded read for filtered queries (`query_ui`). Default forwards to `tree`.
     fn tree_with_options(
         &mut self,
