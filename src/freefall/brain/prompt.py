@@ -227,7 +227,7 @@ query_ui within="Contents" roles=link  (inside a named outline section; do not i
 Roles: button checkbox radio link tab field textarea searchfield combobox cell row text heading navigation main region form table list document window group. Aliases searchbox/textbox/input/togglebutton work.
 Up to 3 query_ui lines per reply, results together. Do not stack redundant queries when one covers the need. Default list is interactive only; for reading content use text="..." (also non-interactive) or text="a|b|c" multi-term in one walk. Never bare query_ui all on a large page. Narrow/responsive layouts collapse search into a Search button/icon: if no searchfield, query text="Search" and click that button to expand it, then query again.
 screenshot "what is missing"  (reason required; better for canvas, images, games, custom-drawn UI, layout, colour or visual state, or sparse/truncated queries)
-On query turns #N is only a list number: click @X,Y. On screenshot turns press/type/focus #N work.
+On query turns #N is only a list number: click X Y (the @X,Y centre). On screenshot turns press/type/focus #N work.
 """
 
 RECIPE_PROMPT = """
@@ -254,7 +254,7 @@ def text_only_note(space: str = "pixels") -> str:
     )
     return (
         f"\nNO screenshot this turn; the list below is the query result. {coords}; "
-        'click @X,Y, narrow with query_ui, or screenshot "what is missing".\n'
+        'click X Y, narrow with query_ui, or screenshot "what is missing".\n'
     )
 
 

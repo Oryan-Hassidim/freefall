@@ -275,6 +275,7 @@ def _clean(line: str) -> str:
     s = s.rstrip("`").strip()
     # click(10, 20) / click 10,20 -> click 10 20
     s = re.sub(r"^([A-Za-z_]+)\((.*)\)\s*;?$", r"\1 \2", s)
+    s = re.sub(r"^([A-Za-z_]+) @(\d+),(\d+)", r"\1 \2 \3", s)  # click @X,Y as shown in query lines
     return s
 
 
