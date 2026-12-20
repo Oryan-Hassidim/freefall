@@ -419,7 +419,7 @@ def test_query_prompt_explains_costs_and_tradeoff():
         "can take ~1s or more while the tree is built (cold)",
         "warm queries usually take tens of ms",
         "match count, elapsed time and whether it was truncated",
-        "switch to screenshot; you may write screenshot at any time",
+        "do not request a screenshot to confirm what the tree already told you",
         "better for canvas, images, games, custom-drawn UI, layout, colour or visual state",
     ):
         assert phrase in QUERY_PROMPT
@@ -502,3 +502,8 @@ def test_outline_keeps_below_fold_headings():
     res = parse_query_result(data, filt)
     assert [e["name"] for e in res["elements"]] == ["Article", "Below Fold"]
     assert res["truncated"] is False
+
+
+def test_prompt_says_finish_from_tree_without_screenshot():
+    assert "do not request a screenshot to confirm" in QUERY_PROMPT
+    assert "Do not stack redundant queries" in QUERY_PROMPT

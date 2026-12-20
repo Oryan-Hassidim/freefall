@@ -636,6 +636,7 @@ class Brain:
         self._prev_actions: list[str] = []
         self._repeat_streak = 0
         self._refused_streak = 0  # turns in a row that ran nothing because every line was refused
+        self._metrics = {"screenshots": 0, "queries": 0, "query_elapsed_ms": 0.0, "input_tokens": 0, "output_tokens": 0}
         self.replans_skipped = 0  # stale-plan checks the element table answered without a frame upload
         # Areas (changed_rect) that changed on their own during this task, not
         # right after an action: a video, a ticker, an animated ad.
@@ -2230,6 +2231,7 @@ class Brain:
         if self.query_ui is not None and not self.cfg.guide and not self.extra_images:
             if self._force_screenshot:
                 self._force_screenshot = False
+                self._metrics["screenshots"] += 1
                 self._log("query_ui", turn=turn, skipped="screenshot_requested", screenshot_sent=True)
             else:
                 # Queued planner filters run sequentially (usually one; up
@@ -2271,6 +2273,10 @@ class Brain:
                     if errors and not text_only:
                         query_result["error"] = errors[0]
                     self._query_groups = usable
+                    self._metrics["queries"] += len(results)
+                    self._metrics["query_elapsed_ms"] += query_result["elapsed_ms"]
+                    if not text_only:
+                        self._metrics["screenshots"] += 1
                     self._log(
                         "query_ui",
                         turn=turn,
@@ -2656,6 +2662,8 @@ class Brain:
         ttft = None
         if pt is not None and pt.first_token_at is not None:
             ttft = (pt.first_token_at - pt.request_start) * 1000
+        self._metrics["input_tokens"] += getattr(pt, "input_tokens", None) or 0
+        self._metrics["output_tokens"] += getattr(pt, "output_tokens", None) or 0
         self._log(
             "turn_done",
             turn=turn,
@@ -3255,6 +3263,13 @@ class Brain:
         result.timings = self.timings
         for t in self.timings:
             self._log("timing", **t.to_dict())
+        summary_metrics = {"turns": turn, **self._metrics}
+        self._log("run_summary", **summary_metrics)
+        self.print(
+            f"run summary: {turn} turns, {self._metrics['screenshots']} screenshots, "
+            f"{self._metrics['queries']} queries in {self._metrics['query_elapsed_ms']:.0f} ms, "
+            f"tokens in/out {self._metrics['input_tokens']}/{self._metrics['output_tokens']}"
+        )
         self._log(
             "run_done",
             status=result.status,
