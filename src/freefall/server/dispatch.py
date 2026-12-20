@@ -502,9 +502,12 @@ class SessionBrain(Brain):
         return el
 
     async def _dispatch(self, cmd, timing, frame, assessment=None, plan=None):
-        if cmd.verb in ("point", "query_ui", "screenshot") or self.refuses(cmd):
+        if cmd.verb in ("point", "query_ui", "screenshot", "recipe") or self.refuses(cmd):
             # Not sent to the client: the pointer lane returns lines, and each
             # one comes back through this method (cmd id, gate, client ack).
+            # A recipe is the same shape: brain-only itself, every mutation
+            # inside it dispatched through here; an assert failure inside a
+            # recipe is planner feedback, not a command failure.
             # Guide mode refuses acting lines before they get a command id.
             return await Brain._dispatch(self, cmd, timing, frame, assessment, plan)
         s = self.executor.s

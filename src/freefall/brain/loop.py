@@ -41,8 +41,23 @@ from ..commands import (
     parse_line,
     quote,
 )
+from ..act.keys import parse_combo
 from ..decide import base as dq
 from ..elements import query_header, query_lines
+from ..recipe import (
+    RecipeError,
+    Selector,
+    Step,
+    describe_element,
+    diff_snapshots,
+    evaluate_assertion,
+    is_checked,
+    is_open,
+    match_selector,
+    parse_recipe,
+    rank_name,
+)
+from ..recipe import snapshot as recipe_snapshot
 from ..decide.base import Decider
 from ..open_links import SCHEME
 from ..providers.base import Message, Provider, ProviderError, blip_delay, next_step, unreadable_reply
@@ -116,6 +131,36 @@ BACKGROUND_OPENED = (
 # submits the field's form or does nothing; it presses no button).
 # "field" and "combobox": the roles the Rust clients (Windows, Linux) report.
 TEXT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "field", "combobox"}
+
+# Code mode (recipe.py, protocol/code-mode-spec.md): one recipe block is
+# bounded as a whole, not just per step, and a `wait` step polls for its
+# selector for at most this long before the recipe stops with state.
+RECIPE_TIMEOUT_S = 45.0
+RECIPE_WAIT_S = 5.0
+RECIPE_SETTLE_S = 0.15  # app reaction time before the after-step query
+# Roles a combobox popup reports its options under, across clients.
+RECIPE_OPTION_ROLES = {"menuitem", "cell", "row", "text", "button", "link"}
+# The before/after snapshot query. Explicit roles (not the bare default)
+# so value-bearing fields report their value on every client: an
+# untargeted Windows query omits field values, which would blank the diff.
+RECIPE_SNAPSHOT_FILTER = {
+    "roles": [
+        "field",
+        "textarea",
+        "searchfield",
+        "combobox",
+        "checkbox",
+        "radio",
+        "button",
+        "link",
+        "tab",
+        "menuitem",
+        "cell",
+        "row",
+        "slider",
+    ],
+    "max_results": 40,
+}
 
 
 def moves_focus(cmd: Command) -> bool:
@@ -375,8 +420,27 @@ class CommandSink(Protocol):
 
 def _redact_query_text(text: str) -> str:
     """A model line with any `query_ui text=...` value redacted, for logs:
-    query text is not logged (protocol/accessibility-query-spec.md)."""
-    return re.sub(r'(query_ui[^\n]*?\btext=)("[^"]*"|' + "'[^']*'" + r"|\S+)", r"\1<redacted>", text)
+    query text is not logged (protocol/accessibility-query-spec.md).
+    Recipe source and recipe feedback carry the same class of text (set
+    values, selector names, app values in diffs), so quoted strings in a
+    recipe block or a recipe result are redacted the same way."""
+    text = re.sub(r'(query_ui[^\n]*?\btext=)("[^"]*"|' + "'[^']*'" + r"|\S+)", r"\1<redacted>", text)
+    quoted = re.compile(r'"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'')
+    if text.startswith(("recipe ", "rejected 'recipe'")):
+        return quoted.sub('"<redacted>"', text)
+    if "\nrecipe" not in text and not text.startswith("recipe"):
+        return text
+    out, in_recipe = [], False
+    for line in text.split("\n"):
+        stripped = line.strip()
+        if stripped in ("recipe", "recipe:"):
+            in_recipe = True
+        elif in_recipe and stripped in ("end", "end;"):
+            in_recipe = False
+        elif in_recipe:
+            line = quoted.sub('"<redacted>"', line)
+        out.append(line)
+    return "\n".join(out)
 
 
 def _labeled_query_lines(groups: list[tuple[dict, dict]], space: str) -> list[str]:
@@ -1447,6 +1511,11 @@ class Brain:
                 self.confirmed.append(f"{cmd.as_written} (ok)")
             self._finish_timing(timing)
             return
+        if cmd.verb == "recipe":
+            if assessment is not None:
+                assessment.cancel()  # each mutation inside is gated on its own, as with point
+            await self._recipe(cmd, timing, frame)
+            return
         if cmd.verb == "point":
             if assessment is not None:
                 assessment.cancel()  # each line the pointer returns is gated on its own
@@ -1692,6 +1761,314 @@ class Brain:
             lines=result.lines,
         )
         self.last_point = result
+        self._finish_timing(timing)
+
+    # ------------------------------------------------------------- recipe
+    def _note_query_elements(self, elements: list[dict]) -> None:
+        """Fold freshly queried elements into the gate's hit-test context,
+        in the table shape `_hit` reads, so a recipe click on an element
+        the turn's first query never listed (a popup option, a field the
+        planner named from an outline) is still classified by its role,
+        name and dialog context instead of as a bare coordinate."""
+        for el in elements:
+            bounds = el.get("bounds")
+            if not (isinstance(bounds, (list, tuple)) and len(bounds) == 4):
+                continue
+            noted = {
+                "role": el.get("role"),
+                "title": el.get("name"),
+                "label": el.get("label"),
+                "placeholder": el.get("placeholder"),
+                "help": el.get("help"),
+                "ancestor": el.get("ancestor"),
+                "dialog": el.get("dialog"),
+                "value": el.get("value"),
+                "enabled": "disabled" not in (el.get("states") or []),
+                "x": bounds[0],
+                "y": bounds[1],
+                "w": bounds[2],
+                "h": bounds[3],
+            }
+            self._query_matches = [
+                m
+                for m in self._query_matches
+                if (m["x"], m["y"], m["w"], m["h"], m["role"])
+                != (bounds[0], bounds[1], bounds[2], bounds[3], el.get("role"))
+            ]
+            self._query_matches.append(noted)
+
+    async def _recipe_query(self, filt: dict, deadline: float) -> tuple[list[dict] | None, str | None]:
+        if self.query_ui is None:
+            return None, "query_ui is unavailable in this session, so recipes cannot resolve selectors"
+        if time.monotonic() > deadline:
+            return None, f"recipe timed out after {RECIPE_TIMEOUT_S:.0f} s"
+        try:
+            res = await self.query_ui(filt)
+        except Exception as exc:  # a failed query stops the recipe with state, not the run
+            return None, f"accessibility query failed ({type(exc).__name__})"
+        if not isinstance(res, dict) or res.get("error"):
+            error = res.get("error") if isinstance(res, dict) else "bad_result"
+            return None, f"accessibility query failed ({error})"
+        elements = [el for el in res.get("elements") or [] if isinstance(el, dict)]
+        self._note_query_elements(elements)
+        return elements, None
+
+    async def _recipe_resolve(
+        self, selector: Selector, deadline: float, *, actionable: bool = True
+    ) -> tuple[dict | None, str | None]:
+        elements, why = await self._recipe_query(selector.filter(), deadline)
+        if elements is None:
+            return None, why
+        el, why = match_selector(elements, selector, actionable=actionable)
+        if el is not None or (why and "ambiguous" in why):
+            return el, why
+        # The substring search can miss when the planner's name is longer
+        # than the label ("Email address" for a field labelled "Email"):
+        # one roles-only retry, matched the same way, before giving up.
+        filt = {"roles": [selector.role], "max_results": 40}
+        if selector.within:
+            filt["within"] = selector.within
+        if "only_interactive" in selector.filter():
+            filt["only_interactive"] = False
+        elements, why2 = await self._recipe_query(filt, deadline)
+        if elements is None:
+            return None, why2
+        el, why2 = match_selector(elements, selector, actionable=actionable)
+        return el, why2 or why
+
+    async def _recipe_dispatch(self, sub: Command, timing: ActionTiming, frame: Frame, label: str) -> str | None:
+        """Run one mutation through the normal dispatch path (Safety Gate,
+        refocus, executor, session cmd ids); return why it did not run."""
+        if self._stopping():
+            return "interrupted"
+        now = self.clock.now()
+        shown = "type [redacted]" if sub.verb == "type" else sub.raw
+        t = ActionTiming(timing.turn, timing.index, f"{shown}  [recipe {label}]", frame.t, now, now, now, now)
+        await self._dispatch(sub, t, frame)
+        if t.extra.get("error"):
+            return f"{sub.verb} failed: {t.extra['error']}"
+        if t.extra.get("repeat_skipped"):
+            return f"{sub.verb} was skipped as a repeat of the previous turns' actions"
+        if t.extra.get("verdict") == "deny":
+            return f"{sub.verb} was denied by the safety gate"
+        if self._stopping():
+            return "interrupted"
+        return None
+
+    async def _recipe_click(self, el: dict, timing: ActionTiming, frame: Frame, label: str) -> str | None:
+        bounds = el.get("bounds")
+        if not (isinstance(bounds, (list, tuple)) and len(bounds) == 4 and bounds[2] > 0 and bounds[3] > 0):
+            return f"{describe_element(el)} has no usable bounds to click"
+        x, y = bounds[0] + bounds[2] // 2, bounds[1] + bounds[3] // 2
+        return await self._recipe_dispatch(
+            Command("click", {"x": x, "y": y, "button": "left", "count": 1}, f"click {x} {y}"), timing, frame, label
+        )
+
+    async def _recipe_press_key(self, key: str, timing: ActionTiming, frame: Frame, label: str) -> str | None:
+        keys = parse_combo(key)
+        if keys is None:  # the parser already validated planner keys; internal keys are known
+            return f"unknown key {key!r}"
+        return await self._recipe_dispatch(
+            Command("press", {"keys": keys}, f"press {'+'.join(keys)}"), timing, frame, label
+        )
+
+    async def _recipe_select(
+        self, step: Step, timing: ActionTiming, frame: Frame, deadline: float, label: str
+    ) -> str | None:
+        """Combobox select: click it open, query the popup options, click
+        the option, then verify the popup actually closed (Escape, then
+        Tab, if it lingers). A popup left open swallows the next step's
+        clicks, which is how a form recipe silently half-fills."""
+        assert step.selector is not None and step.text is not None
+        el, why = await self._recipe_resolve(step.selector, deadline)
+        if el is None:
+            return why
+        if not is_open(el) and (why := await self._recipe_click(el, timing, frame, label)):
+            return why  # already open: a click would toggle it shut
+        option, seen = None, []
+        for attempt in range(2):  # the popup may still be animating in
+            await asyncio.sleep(RECIPE_SETTLE_S + attempt * 0.2)
+            elements, why = await self._recipe_query(
+                {"text_contains": step.text, "only_interactive": False, "max_results": 40}, deadline
+            )
+            if elements is None:
+                return why
+            seen = [e for e in elements if e.get("role") in RECIPE_OPTION_ROLES and e.get("bounds") != el.get("bounds")]
+            ranked = [(rank_name(e, step.text), e) for e in seen]
+            ranked = [(r, e) for r, e in ranked if r is not None]
+            if not ranked:
+                continue
+            best = min(r for r, _e in ranked)
+            tied = [e for r, e in ranked if r == best]
+            if len(tied) > 1:
+                await self._recipe_press_key("escape", timing, frame, label)
+                cands = "; ".join(describe_element(e) for e in tied[:6])
+                return f"option {quote(step.text)} is ambiguous: {len(tied)} matches ({cands})"
+            option = tied[0]
+            break
+        if option is None:
+            if self.cfg.dry_run:
+                return None  # simulated click opened nothing; assume the option exists
+            await self._recipe_press_key("escape", timing, frame, label)
+            cands = "; ".join(describe_element(e) for e in seen[:6]) or "none"
+            return f"no option {quote(step.text)} appeared for {step.selector.describe()}; options seen: {cands}"
+        if why := await self._recipe_click(option, timing, frame, label):
+            return why
+        for key in (None, "escape", "tab"):
+            if key is not None:
+                if why := await self._recipe_press_key(key, timing, frame, label):
+                    return why
+            await asyncio.sleep(RECIPE_SETTLE_S)
+            el, why = await self._recipe_resolve(step.selector, deadline, actionable=False)
+            if el is None:
+                return why
+            if not is_open(el):
+                return None
+        return f"{step.selector.describe()} is still expanded after choosing {quote(step.text)} (popup did not close)"
+
+    async def _recipe_step(
+        self, step: Step, timing: ActionTiming, frame: Frame, deadline: float, label: str
+    ) -> tuple[str | None, str]:
+        """Run one step; (why it failed or None, note for the report)."""
+        verb, selector = step.verb, step.selector
+        if verb == "report":
+            return None, f"report: {step.text}"
+        if verb == "assert":
+            assert step.assertion is not None
+            if self.cfg.dry_run:
+                return None, "not checked in dry-run (nothing was really typed or clicked)"
+            elements, why = await self._recipe_query(step.assertion.selector.filter(), deadline)
+            if elements is None:
+                return why, ""
+            ok, detail = evaluate_assertion(step.assertion, elements)
+            if not ok and "no " in detail:
+                # Same roles-only retry as resolve, for a name longer than the label.
+                filt = {"roles": [step.assertion.selector.role], "max_results": 40}
+                if step.assertion.selector.within:
+                    filt["within"] = step.assertion.selector.within
+                elements, why = await self._recipe_query(filt, deadline)
+                if elements is not None:
+                    ok, detail = evaluate_assertion(step.assertion, elements)
+            return (None, detail) if ok else (detail, "")
+        if verb == "press" and selector is None:
+            return await self._recipe_press_key(step.text or "", timing, frame, label), ""
+        assert selector is not None
+        if verb == "wait":
+            end = min(deadline, time.monotonic() + RECIPE_WAIT_S)
+            while True:
+                el, why = await self._recipe_resolve(selector, deadline)
+                if el is not None:
+                    return None, f"found {describe_element(el)}"
+                if why and "ambiguous" in why:
+                    return why, ""
+                if time.monotonic() >= end:
+                    return f"wait timed out after {RECIPE_WAIT_S:.0f} s: {why}", ""
+                await asyncio.sleep(0.25)
+        if verb == "capture":
+            # Write-only: the value goes to the planner's report, never
+            # back into the recipe (there are no variables to bind).
+            el, why = await self._recipe_resolve(selector, deadline, actionable=False)
+            return (why, "") if el is None else (None, f"captured {describe_element(el)}")
+        if verb == "select":
+            return await self._recipe_select(step, timing, frame, deadline, label), ""
+        el, why = await self._recipe_resolve(selector, deadline)
+        if el is None:
+            return why, ""
+        if verb == "press":
+            return await self._recipe_click(el, timing, frame, label), ""
+        if verb in ("check", "uncheck", "choose"):
+            want = verb != "uncheck"
+            if is_checked(el) == want:
+                return None, f"already {'checked' if want else 'unchecked'}, no click"
+            return await self._recipe_click(el, timing, frame, label), ""
+        if verb == "set":
+            if why := await self._recipe_click(el, timing, frame, label):
+                return why, ""
+            select_all = "cmd+a" if resolve_platform(self.cfg.platform) == "macos" else "ctrl+a"
+            if why := await self._recipe_press_key(select_all, timing, frame, label):
+                return why, ""
+            if step.text:
+                sub = Command("type", {"text": step.text}, f"type {quote(step.text)}")
+                return await self._recipe_dispatch(sub, timing, frame, label), ""
+            return await self._recipe_press_key("delete", timing, frame, label), ""
+        return f"unknown recipe verb {verb!r}", ""  # unreachable: the parser closes the verb set
+
+    async def _recipe(self, cmd: Command, timing: ActionTiming, frame: Frame) -> None:
+        """Execute a parsed recipe block: resolve each selector fresh via
+        query_ui, act through the gated command path, diff a before/after
+        query snapshot per step, and stop at the first failure with the
+        diff and current state as next-turn feedback (no screenshot)."""
+        steps: list[Step] = cmd.args.get("steps") or []
+        deadline = time.monotonic() + RECIPE_TIMEOUT_S
+        report: list[str] = []
+        failure: str | None = None
+        failed_at = 0
+        if self.query_ui is None:
+            failure = "query_ui is unavailable in this session, so recipes cannot resolve selectors; use command lines"
+        elements, why = (None, failure) if failure else await self._recipe_query(dict(RECIPE_SNAPSHOT_FILTER), deadline)
+        before = recipe_snapshot(elements or [])
+        last_elements = elements or []
+        if elements is None and failure is None:
+            report.append(f"before snapshot unavailable ({why}); diffs may be empty")
+        completed = 0
+        for i, step in enumerate(steps, 1):
+            if failure is not None:
+                break
+            if self._stopping():
+                failure, failed_at = "interrupted", i
+                break
+            label = f"step {i}/{len(steps)}"
+            self.print(f"recipe {label}: {step.describe()}")
+            why, note = await self._recipe_step(step, timing, frame, deadline, label)
+            if step.verb != "report":
+                if step.verb in ("set", "select", "check", "uncheck", "choose", "press"):
+                    await asyncio.sleep(RECIPE_SETTLE_S)
+                after_elements, snap_why = await self._recipe_query(dict(RECIPE_SNAPSHOT_FILTER), deadline)
+                if after_elements is not None:
+                    diff = diff_snapshots(before, recipe_snapshot(after_elements))
+                    before, last_elements = recipe_snapshot(after_elements), after_elements
+                else:
+                    diff = [f"after snapshot unavailable ({snap_why})"]
+            else:
+                diff = []
+            line = f"step {i} {step.describe()}: {'FAILED' if why else 'ok'}"
+            if note:
+                line += f" ({note})"
+            if diff:
+                line += "; diff: " + "; ".join(diff)
+            report.append(line)
+            if why is not None:
+                failure, failed_at = why, i
+                break
+            completed = i
+        timing.dispatched_t = self.clock.now()
+        timing.extra["verdict"] = "allow"
+        timing.extra["recipe_steps"] = len(steps)
+        timing.extra["recipe_completed"] = completed
+        if failure is not None:
+            timing.extra["recipe_failed_step"] = failed_at or None
+            self.confirmed.append(
+                f"recipe ({len(steps)} steps) (failed at step {failed_at or '-'}: {failure.split(':')[0]})"
+            )
+            head = (
+                f"recipe result: FAILED at step {failed_at}/{len(steps)}: {failure}"
+                if failed_at
+                else f"recipe result: FAILED before step 1: {failure}"
+            )
+            if failed_at and failed_at < len(steps):
+                head += f" Steps {failed_at + 1}-{len(steps)} did not run."
+        else:
+            self.confirmed.append(f"recipe ({len(steps)} steps) (ok)")
+            head = f"recipe result: all {len(steps)} steps ok"
+        state = "; ".join(describe_element(el) for el in last_elements[:12])
+        tail = f"state now: {state}" if state else "state now: no elements in the last query"
+        tail += ". Next turn is a fresh accessibility query (no screenshot); write screenshot if you need to see it."
+        self.feedback.append("\n".join([head, *report, tail]))
+        self.print(f"  {head}")
+        self._log("recipe", steps=len(steps), completed=completed, failed_step=failed_at or None)
+        if self.query_ui is not None:
+            self._query_filters = [{}]
+            self._force_screenshot = False
         self._finish_timing(timing)
 
     def _report(self, cmd: Command, events: list[OSEvent], verdict: Verdict, timing: ActionTiming) -> None:
@@ -2126,6 +2503,32 @@ class Brain:
             if text_only
             else "Look at the new screenshot and plan from there."
         )
+        # Code mode: a `recipe` ... `end` block is collected whole and
+        # parsed to a closed AST before anything in it runs; lines outside
+        # the block stream through the line parser as before, in order.
+        pending = ""
+        recipe_lines: list[str] | None = None
+
+        def feed_line(line: str, now: float, ls: float | None) -> None:
+            nonlocal recipe_lines
+            stripped = line.strip()
+            if recipe_lines is not None:
+                if stripped in ("end", "end;"):
+                    source, recipe_lines = "\n".join(recipe_lines), None
+                    try:
+                        steps = parse_recipe(source)
+                    except RecipeError as exc:
+                        handle([Rejected("recipe", str(exc))], now, ls)
+                    else:
+                        handle([Command("recipe", {"steps": steps}, f"recipe ({len(steps)} steps)")], now, ls)
+                else:
+                    recipe_lines.append(line)
+                return
+            if stripped in ("recipe", "recipe:"):
+                recipe_lines = []
+                return
+            handle(parser.feed(line + "\n"), now, ls)
+
         guard = StreamGuard()
         try:
             async for raw_chunk in stream:
@@ -2149,12 +2552,11 @@ class Brain:
                 text_parts.append(chunk)
                 if line_start is None and chunk.strip():
                     line_start = now
-                if "\n" in chunk:
-                    parsed = parser.feed(chunk)
-                    handle(parsed, now, line_start)
-                    line_start = now if parser.buffer.strip() else None
-                else:
-                    parser.feed(chunk)
+                pending += chunk
+                while "\n" in pending:
+                    line, pending = pending.split("\n", 1)
+                    feed_line(line, now, line_start)
+                    line_start = now if pending.strip() or recipe_lines is not None else None
             else:
                 if guard.missing:
                     # A gap that was never filled: the lines after it never run.
@@ -2165,19 +2567,40 @@ class Brain:
                     # A stream of role or usage events can end normally. Sending
                     # the screen again with command feedback would waste a turn.
                     raise ProviderError("the planner returned no text")
-                elif getattr(getattr(self.provider, "timing", None), "truncated", False) and parser.buffer.strip():
+                elif getattr(getattr(self.provider, "timing", None), "truncated", False) and (
+                    pending.strip() or parser.buffer.strip() or recipe_lines is not None
+                ):
                     # The reply stopped at the token limit in the middle of a
                     # line: `click 640 300` cut to `click 640 3` is a valid
-                    # command the model never meant. The finished lines ran.
-                    cut = parser.buffer.strip()
-                    parser.buffer = ""
+                    # command the model never meant. The finished lines ran;
+                    # an unclosed recipe block ran nothing at all.
+                    cut = pending.strip() or parser.buffer.strip()
+                    pending = parser.buffer = ""
                     self.print(f"reply cut at the token limit: {cut[:80]!r} did not run")
                     self._log("reply_cut", turn=turn, raw=_redact_query_text(cut))
                     self.feedback.append(
                         f"Your reply was cut off at the token limit, so its last line {cut[:80]!r} did not run. "
                         "Resend that command, and keep replies shorter."
                     )
+                    if recipe_lines is not None:
+                        recipe_lines = None
+                        self.feedback.append("The recipe block was cut off before end, so no step in it ran.")
                 else:
+                    if pending.strip():
+                        feed_line(pending, self.clock.now(), line_start)
+                        pending = ""
+                    if recipe_lines is not None:
+                        recipe_lines = None
+                        handle(
+                            [
+                                Rejected(
+                                    "recipe",
+                                    "the recipe block was not closed with end on its own line; nothing in it ran",
+                                )
+                            ],
+                            self.clock.now(),
+                            line_start,
+                        )
                     handle(parser.flush(), self.clock.now(), line_start)
             queue.put_nowait(None)
             await disp_task

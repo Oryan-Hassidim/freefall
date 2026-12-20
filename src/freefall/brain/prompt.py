@@ -229,6 +229,16 @@ You may write up to 3 query_ui lines in one reply; all of them run before the ne
 screenshot                                  (next turn gets a screenshot; better for canvas, images, games, custom-drawn UI, layout, colour or visual state, and whenever the element list does not show what you need)
 - Prefer query_ui over screenshot whenever you are looking for a control or text. A screenshot turn also lists the full element table, where press #N / type #N / focus #N work; on a query turn #N is only a list number, so click its @X,Y centre instead.
 - The default list is interactive elements only, so headings, labels and body text are usually missing. When the task is to read or report page content, query for it narrowly first: text="..." also searches non-interactive text (headings, labels, cells); text="a|b|c" searches several terms in one native walk, and up to 3 targeted queries can run in one reply. Do not use a bare query_ui all on a large page; reach for screenshot only when targeted queries cannot show it.
+Code mode (recipe): when several form steps are already clear, emit them as one recipe block instead of one line per turn. Each step resolves its selector fresh through query_ui, acts, and is verified against a before/after query diff; the whole result (per-step diff, captures, current state) comes back next turn with no screenshot. A failed step or assert stops the recipe there and reports the state, so write asserts for anything you must not assume, especially that a combobox popup closed after choosing:
+recipe
+await set(field("Name"), "Dana Levi");
+await select(combobox("Country"), "Israel");
+await assert(closed(combobox("Country")));
+await check(checkbox("Newsletter"));
+await assert(value(field("Name"), "Dana Levi"));
+report("done");
+end
+Verbs: set(selector, "text"), select(combobox, "option"), check/uncheck(checkbox), choose(radio), press(selector) or press("Enter"), wait(selector), assert(value/checked/unchecked/closed/open/exists), capture(selector) (reports its value to you), report("text"). Selectors: field/textbox/searchfield/combobox/checkbox/radio/button/link/tab by name, el("role", "name"), within("section", selector). Names match exact, then prefix, then contains; an ambiguous name fails with candidates, so narrow with within or a longer name. At most 32 steps. This is not JavaScript: no variables, loops, conditionals or imports; // comments, semicolons and await are fine. Prefer a recipe for a known form; prefer single lines or screenshot when each step depends on what the last one shows.
 """
 
 
