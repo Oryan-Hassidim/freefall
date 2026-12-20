@@ -62,6 +62,10 @@ pub struct TreeOptions {
     /// Normal filtered query asking only for elements inside the frame
     /// (ignored when `outline` is true).
     pub only_visible: bool,
+    /// Query asks only for structural/semantic roles (e.g. `roles=["heading"]`
+    /// without `within`) that a visible+structure cache already holds in full,
+    /// even when `only_visible` is false.
+    pub structure_only: bool,
 }
 
 /// Result of a bounded accessibility tree read (`tree_with_options`).

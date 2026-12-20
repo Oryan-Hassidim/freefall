@@ -661,8 +661,40 @@ pub fn project_cached_tree(
     }
 }
 
+/// How much of the UIA subtree a cached `TreeRead` materialized.
+/// `VisibleAndStructure` prunes offscreen non-structural leaves inside the
+/// target browser's UIA provider (cutting cold BuildCache + walk ~2x on large
+/// web pages) while keeping all onscreen nodes plus every heading, landmark,
+/// table, document, window, and dialog; `Full` includes offscreen leaves too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeCoverage {
+    VisibleAndStructure,
+    Full,
+}
+
+impl TreeCoverage {
+    pub fn satisfies(self, required: Self) -> bool {
+        matches!(
+            (self, required),
+            (Self::Full, _) | (Self::VisibleAndStructure, Self::VisibleAndStructure)
+        )
+    }
+}
+
+/// Minimum cache coverage needed for one filtered query or element-table read.
+/// Non-browser apps keep `Full` (their trees are small and may not expose
+/// browser `IsOffscreen`/landmark metadata reliably).
+pub fn required_coverage(opts: TreeOptions, has_browser_window: bool) -> TreeCoverage {
+    if has_browser_window && (opts.outline || opts.only_visible || opts.structure_only) {
+        TreeCoverage::VisibleAndStructure
+    } else {
+        TreeCoverage::Full
+    }
+}
+
 pub struct CachedTree<P = ()> {
     pub key: TreeCacheKey,
+    pub coverage: TreeCoverage,
     pub read: TreeRead,
     /// True once all value-bearing fields (`EDIT`/`COMBO_BOX`) have been read into `read.nodes`.
     pub has_values: bool,
@@ -703,6 +735,7 @@ impl<P> TreeCache<P> {
     pub fn get_mut(
         &mut self,
         key: &TreeCacheKey,
+        required: TreeCoverage,
         epoch: (u64, u64),
         windows: &[(isize, String)],
         now: Instant,
@@ -719,13 +752,16 @@ impl<P> TreeCache<P> {
             self.entry = None;
             return None;
         }
-        self.entry.as_mut().filter(|e| &e.key == key)
+        self.entry
+            .as_mut()
+            .filter(|e| &e.key == key && e.coverage.satisfies(required))
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn insert(
         &mut self,
         key: TreeCacheKey,
+        coverage: TreeCoverage,
         epoch: (u64, u64),
         windows: Vec<(isize, String)>,
         read: TreeRead,
@@ -740,6 +776,7 @@ impl<P> TreeCache<P> {
         self.windows = windows;
         self.entry = Some(CachedTree {
             key,
+            coverage,
             read,
             has_values,
             pending_values,
@@ -2129,11 +2166,20 @@ mod tests {
         let counter = InvalidationCounter::new();
         let ep0 = (counter.load(), 0);
 
-        cache.insert(key.clone(), ep0, wins_v1.clone(), content_read.clone(), true, (), t0);
+        cache.insert(
+            key.clone(),
+            TreeCoverage::Full,
+            ep0,
+            wins_v1.clone(),
+            content_read.clone(),
+            true,
+            (),
+            t0,
+        );
         // Hit well past the old 2s TTL, within the 30s TTL.
         assert_eq!(
             cache
-                .get_mut(&key, ep0, &wins_v1, t0 + Duration::from_secs(25))
+                .get_mut(&key, TreeCoverage::Full, ep0, &wins_v1, t0 + Duration::from_secs(25))
                 .map(|c| c.read.clone()),
             Some(content_read.clone())
         );
@@ -2141,7 +2187,7 @@ mod tests {
         // One cached superset tree serves outline, visible-only, all-visible + values,
         // and depth-limited projections without rebuilding.
         let superset = &cache
-            .get_mut(&key, ep0, &wins_v1, t0 + Duration::from_secs(26))
+            .get_mut(&key, TreeCoverage::Full, ep0, &wins_v1, t0 + Duration::from_secs(26))
             .unwrap()
             .read;
 
@@ -2156,6 +2202,7 @@ mod tests {
                 deadline: None,
                 outline: true,
                 only_visible: false,
+                structure_only: false,
             },
             40,
         );
@@ -2206,6 +2253,7 @@ mod tests {
                 deadline: None,
                 outline: false,
                 only_visible: true,
+                structure_only: false,
             },
             40,
         );
@@ -2228,6 +2276,7 @@ mod tests {
                 deadline: None,
                 outline: false,
                 only_visible: false,
+                structure_only: false,
             },
             40,
         );
@@ -2248,6 +2297,7 @@ mod tests {
                 deadline: None,
                 outline: false,
                 only_visible: false,
+                structure_only: false,
             },
             40,
         );
@@ -2278,30 +2328,131 @@ mod tests {
         // Miss once TTL (> 30s) expires.
         assert!(
             cache
-                .get_mut(&key, ep0, &wins_v1, t0 + TREE_CACHE_TTL + Duration::from_millis(1))
+                .get_mut(
+                    &key,
+                    TreeCoverage::Full,
+                    ep0,
+                    &wins_v1,
+                    t0 + TREE_CACHE_TTL + Duration::from_millis(1)
+                )
                 .is_none()
         );
 
         // Invalidate on window title change.
-        cache.insert(key.clone(), ep0, wins_v1.clone(), content_read.clone(), true, (), t0);
-        assert!(cache.get_mut(&key, ep0, &wins_v2, t0 + Duration::from_millis(50)).is_none());
+        cache.insert(
+            key.clone(),
+            TreeCoverage::Full,
+            ep0,
+            wins_v1.clone(),
+            content_read.clone(),
+            true,
+            (),
+            t0,
+        );
         assert!(
-            cache.get_mut(&key, ep0, &wins_v1, t0 + Duration::from_millis(60)).is_none(),
+            cache
+                .get_mut(&key, TreeCoverage::Full, ep0, &wins_v2, t0 + Duration::from_millis(50))
+                .is_none()
+        );
+        assert!(
+            cache
+                .get_mut(&key, TreeCoverage::Full, ep0, &wins_v1, t0 + Duration::from_millis(60))
+                .is_none(),
             "mismatch clears stale entry"
         );
 
         // Invalidate on input/action counter bump.
-        cache.insert(key.clone(), ep0, wins_v1.clone(), content_read.clone(), true, (), t0);
+        cache.insert(
+            key.clone(),
+            TreeCoverage::Full,
+            ep0,
+            wins_v1.clone(),
+            content_read.clone(),
+            true,
+            (),
+            t0,
+        );
         counter.bump();
         let ep1 = (counter.load(), 0);
-        assert!(cache.get_mut(&key, ep1, &wins_v1, t0 + Duration::from_millis(50)).is_none());
-
-        // Invalidate on user input count change.
-        cache.insert(key.clone(), ep1, wins_v1.clone(), content_read.clone(), true, (), t0);
         assert!(
             cache
-                .get_mut(&key, (ep1.0, 1), &wins_v1, t0 + Duration::from_millis(50))
+                .get_mut(&key, TreeCoverage::Full, ep1, &wins_v1, t0 + Duration::from_millis(50))
                 .is_none()
+        );
+
+        // Invalidate on user input count change.
+        cache.insert(
+            key.clone(),
+            TreeCoverage::Full,
+            ep1,
+            wins_v1.clone(),
+            content_read.clone(),
+            true,
+            (),
+            t0,
+        );
+        assert!(
+            cache
+                .get_mut(
+                    &key,
+                    TreeCoverage::Full,
+                    (ep1.0, 1),
+                    &wins_v1,
+                    t0 + Duration::from_millis(50)
+                )
+                .is_none()
+        );
+
+        // Two-tier coverage: VisibleAndStructure hits VisibleAndStructure, misses Full,
+        // and Full satisfies both.
+        cache.insert(
+            key.clone(),
+            TreeCoverage::VisibleAndStructure,
+            ep1,
+            wins_v1.clone(),
+            content_read.clone(),
+            true,
+            (),
+            t0,
+        );
+        assert!(
+            cache
+                .get_mut(
+                    &key,
+                    TreeCoverage::VisibleAndStructure,
+                    ep1,
+                    &wins_v1,
+                    t0 + Duration::from_millis(10)
+                )
+                .is_some()
+        );
+        assert!(
+            cache
+                .get_mut(&key, TreeCoverage::Full, ep1, &wins_v1, t0 + Duration::from_millis(15))
+                .is_none(),
+            "Full query must miss a VisibleAndStructure cache entry so WinAx upgrades"
+        );
+        cache.insert(
+            key.clone(),
+            TreeCoverage::Full,
+            ep1,
+            wins_v1.clone(),
+            content_read.clone(),
+            true,
+            (),
+            t0,
+        );
+        assert!(
+            cache
+                .get_mut(
+                    &key,
+                    TreeCoverage::VisibleAndStructure,
+                    ep1,
+                    &wins_v1,
+                    t0 + Duration::from_millis(20)
+                )
+                .is_some(),
+            "Full cache entry must satisfy VisibleAndStructure queries too"
         );
 
         // Timed-out, empty, and chrome-only reads are never cached (preserves lazy retry).
@@ -2330,8 +2481,28 @@ mod tests {
             timed_out: false,
         };
         assert!(!is_cacheable(&chrome_only_read));
-        cache.insert(key.clone(), ep1, wins_v1.clone(), chrome_only_read, true, (), t0);
-        assert!(cache.get_mut(&key, ep1, &wins_v1, t0 + Duration::from_millis(50)).is_none());
+        cache.clear();
+        cache.insert(
+            key.clone(),
+            TreeCoverage::Full,
+            ep1,
+            wins_v1.clone(),
+            chrome_only_read,
+            true,
+            (),
+            t0,
+        );
+        assert!(
+            cache
+                .get_mut(
+                    &key,
+                    TreeCoverage::VisibleAndStructure,
+                    ep1,
+                    &wins_v1,
+                    t0 + Duration::from_millis(50)
+                )
+                .is_none()
+        );
     }
 
     #[test]
@@ -2528,5 +2699,45 @@ mod tests {
         let roots = [root];
         let located = locate(&roots, wiki_search, &start, target).expect("locate must find searchfield");
         assert_eq!(located.handle, 4);
+    }
+
+    #[test]
+    fn required_coverage_uses_fast_visible_and_structure_only_for_browsers() {
+        let base = TreeOptions {
+            read_values: false,
+            max_depth: 24,
+            deadline: None,
+            outline: false,
+            only_visible: false,
+            structure_only: false,
+        };
+        // Non-browser apps always require Full coverage.
+        assert_eq!(
+            required_coverage(TreeOptions { only_visible: true, ..base }, false),
+            TreeCoverage::Full
+        );
+        assert_eq!(
+            required_coverage(TreeOptions { outline: true, ..base }, false),
+            TreeCoverage::Full
+        );
+        assert_eq!(
+            required_coverage(TreeOptions { structure_only: true, ..base }, false),
+            TreeCoverage::Full
+        );
+        // Browser windows use VisibleAndStructure for visible, outline, and structure-only queries.
+        assert_eq!(
+            required_coverage(TreeOptions { only_visible: true, ..base }, true),
+            TreeCoverage::VisibleAndStructure
+        );
+        assert_eq!(
+            required_coverage(TreeOptions { outline: true, ..base }, true),
+            TreeCoverage::VisibleAndStructure
+        );
+        assert_eq!(
+            required_coverage(TreeOptions { structure_only: true, ..base }, true),
+            TreeCoverage::VisibleAndStructure
+        );
+        // Browser offscreen text/link queries (`only_visible=false`, not outline/structure_only) require Full.
+        assert_eq!(required_coverage(base, true), TreeCoverage::Full);
     }
 }

@@ -245,6 +245,7 @@ impl<T: Transport> Client<T> {
                     deadline: Some(materialize_deadline),
                     outline,
                     only_visible: !outline && q.only_visible.unwrap_or(true),
+                    structure_only: crate::query::is_structure_only(q),
                 };
                 let mut outcome = None;
                 for attempt in 0..2 {

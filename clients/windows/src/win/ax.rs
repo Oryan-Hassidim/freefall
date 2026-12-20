@@ -19,30 +19,31 @@ use freefall_client_core::backend::{Accessibility, AxAction, TreeOptions, TreeRe
 use freefall_client_core::privacy::{AxNode, TargetBinding};
 use freefall_client_core::protocol::AxElement;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-use windows::Win32::System::Variant::VT_UNKNOWN;
+use windows::Win32::System::Variant::{VARIANT, VT_UNKNOWN};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded, ExpandCollapseState_LeafNode,
-    ExpandCollapseState_PartiallyExpanded, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
-    IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
-    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
-    ToggleState_Indeterminate, ToggleState_Off, ToggleState_On, TreeScope_Subtree, UIA_AriaPropertiesPropertyId,
-    UIA_AriaRolePropertyId, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId,
-    UIA_ControlTypePropertyId, UIA_CustomControlTypeId, UIA_DataGridControlTypeId,
-    UIA_ExpandCollapseExpandCollapseStatePropertyId, UIA_ExpandCollapsePatternId, UIA_GroupControlTypeId,
-    UIA_HasKeyboardFocusPropertyId, UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsDialogPropertyId,
-    UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_ListControlTypeId,
-    UIA_NamePropertyId, UIA_PROPERTY_ID, UIA_PaneControlTypeId, UIA_ProcessIdPropertyId, UIA_ProgressBarControlTypeId,
-    UIA_ScrollBarControlTypeId, UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId,
-    UIA_SeparatorControlTypeId, UIA_TableControlTypeId, UIA_ThumbControlTypeId, UIA_TitleBarControlTypeId,
-    UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId, UIA_ToolTipControlTypeId, UIA_TreeControlTypeId,
-    UIA_ValuePatternId, UIA_WindowIsModalPropertyId,
+    ExpandCollapseState_PartiallyExpanded, HeadingLevel_None, IUIAutomation, IUIAutomationCacheRequest,
+    IUIAutomationCondition, IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
+    IUIAutomationLegacyIAccessiblePattern, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern,
+    IUIAutomationTreeWalker, IUIAutomationValuePattern, ToggleState_Indeterminate, ToggleState_Off, ToggleState_On,
+    TreeScope_Subtree, UIA_AriaPropertiesPropertyId, UIA_AriaRolePropertyId, UIA_AutomationIdPropertyId,
+    UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_CustomControlTypeId,
+    UIA_DataGridControlTypeId, UIA_DocumentControlTypeId, UIA_ExpandCollapseExpandCollapseStatePropertyId,
+    UIA_ExpandCollapsePatternId, UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_HeadingLevelPropertyId,
+    UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId,
+    UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_LandmarkTypePropertyId, UIA_LegacyIAccessiblePatternId,
+    UIA_ListControlTypeId, UIA_NamePropertyId, UIA_PROPERTY_ID, UIA_PaneControlTypeId, UIA_ProcessIdPropertyId,
+    UIA_ProgressBarControlTypeId, UIA_ScrollBarControlTypeId, UIA_SelectionItemIsSelectedPropertyId,
+    UIA_SelectionItemPatternId, UIA_SeparatorControlTypeId, UIA_TableControlTypeId, UIA_ThumbControlTypeId,
+    UIA_TitleBarControlTypeId, UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId, UIA_ToolTipControlTypeId,
+    UIA_TreeControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId, UIA_WindowIsModalPropertyId,
 };
 use windows::core::BSTR;
 
 use super::{monitor, probe};
 use crate::uia::{
-    self, InvalidationCounter, Patterns, TreeCache, TreeCacheKey, UiaAct, UiaElement, control, expand_collapse_state,
-    property, toggle_state,
+    self, InvalidationCounter, Patterns, TreeCache, TreeCacheKey, TreeCoverage, UiaAct, UiaElement, control,
+    expand_collapse_state, property, toggle_state,
 };
 use crate::winlist;
 
@@ -94,9 +95,10 @@ const MAX_DEPTH: usize = 40;
 /// Materialization cap for `tree_for_table` cache-miss builds.
 const TABLE_TREE_BUDGET: std::time::Duration = std::time::Duration::from_secs(4);
 /// Polling bounds when a browser window is caught mid-navigation (no populated
-/// `document` yet): short sleeps within the materialization deadline let the
-/// new page finish exposing its UIA document instead of returning an empty turn.
-const NAV_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(120);
+/// `document` yet): lightweight UIA document-child probes (~3-15ms) wait inside
+/// the materialization deadline until the new page exposes content before
+/// paying for a full `BuildCache`.
+const NAV_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 const NAV_WAIT_CAP: std::time::Duration = std::time::Duration::from_millis(1500);
 const NAV_BUILD_HEADROOM: std::time::Duration = std::time::Duration::from_millis(1000);
 
@@ -160,6 +162,16 @@ pub struct WinAx {
     background: bool,
     uia: IUIAutomation,
     cache: IUIAutomationCacheRequest,
+    /// Faster browser cache request that prunes offscreen non-structural leaves
+    /// inside the target process (`ControlView && (!IsOffscreen || HeadingLevel
+    /// != None || LandmarkType != 0 || Document/Window/Table/DataGrid/Dialog)`).
+    /// None on older Windows builds that reject any of those conditions.
+    fast_cache: Option<IUIAutomationCacheRequest>,
+    /// Lightweight probe helpers used only when a browser window is caught
+    /// mid-navigation, avoiding repeated `BuildCache` calls during polling.
+    doc_cond: Option<IUIAutomationCondition>,
+    dialog_cond: Option<IUIAutomationCondition>,
+    control_walker: Option<IUIAutomationTreeWalker>,
     /// Live elements of the last read, indexed by `UiaElement::handle`.
     store: Vec<IUIAutomationElement>,
     last: Vec<UiaElement>,
@@ -169,6 +181,68 @@ pub struct WinAx {
     invalidation: InvalidationCounter,
     #[cfg(test)]
     build_cache_calls: usize,
+}
+
+/// Build the integer-only `VisibleAndStructure` cache request. Returns `None`
+/// on older Windows builds that do not support `HeadingLevel`/`LandmarkType`.
+unsafe fn build_fast_cache(
+    uia: &IUIAutomation,
+    ctrl_view: &IUIAutomationCondition,
+) -> Option<IUIAutomationCacheRequest> {
+    // SAFETY: called during `WinAx::with_invalidation` on an MTA-initialized UIA client.
+    unsafe {
+        let not_off = uia
+            .CreatePropertyCondition(UIA_IsOffscreenPropertyId, &VARIANT::from(false))
+            .ok()?;
+        let hl_none = uia
+            .CreatePropertyCondition(UIA_HeadingLevelPropertyId, &VARIANT::from(HeadingLevel_None.0))
+            .ok()?;
+        let is_heading = uia.CreateNotCondition(&hl_none).ok()?;
+        let lm_zero = uia
+            .CreatePropertyCondition(UIA_LandmarkTypePropertyId, &VARIANT::from(0i32))
+            .ok()?;
+        let is_landmark = uia.CreateNotCondition(&lm_zero).ok()?;
+        let is_doc = uia
+            .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_DocumentControlTypeId.0))
+            .ok()?;
+        let is_win = uia
+            .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_WindowControlTypeId.0))
+            .ok()?;
+        let is_tbl = uia
+            .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_TableControlTypeId.0))
+            .ok()?;
+        let is_grid = uia
+            .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_DataGridControlTypeId.0))
+            .ok()?;
+        let is_mod = uia
+            .CreatePropertyCondition(UIA_WindowIsModalPropertyId, &VARIANT::from(true))
+            .ok()?;
+
+        let mut fast_or = uia.CreateOrCondition(&not_off, &is_heading).ok()?;
+        fast_or = uia.CreateOrCondition(&fast_or, &is_landmark).ok()?;
+        fast_or = uia.CreateOrCondition(&fast_or, &is_doc).ok()?;
+        fast_or = uia.CreateOrCondition(&fast_or, &is_win).ok()?;
+        fast_or = uia.CreateOrCondition(&fast_or, &is_tbl).ok()?;
+        fast_or = uia.CreateOrCondition(&fast_or, &is_grid).ok()?;
+        fast_or = uia.CreateOrCondition(&fast_or, &is_mod).ok()?;
+        if let Ok(is_dlg) = uia.CreatePropertyCondition(UIA_IsDialogPropertyId, &VARIANT::from(true))
+            && let Ok(with_dlg) = uia.CreateOrCondition(&fast_or, &is_dlg)
+        {
+            fast_or = with_dlg;
+        }
+        let fast_filter = uia.CreateAndCondition(ctrl_view, &fast_or).ok()?;
+
+        let fast = uia.CreateCacheRequest().ok()?;
+        for id in property::CACHED {
+            fast.AddProperty(UIA_PROPERTY_ID(id)).ok()?;
+        }
+        for id in property::DIALOG {
+            let _ = fast.AddProperty(UIA_PROPERTY_ID(id));
+        }
+        fast.SetTreeScope(TreeScope_Subtree).ok()?;
+        fast.SetTreeFilter(&fast_filter).ok()?;
+        Some(fast)
+    }
 }
 
 impl WinAx {
@@ -181,6 +255,7 @@ impl WinAx {
         unsafe {
             let uia: IUIAutomation =
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(err("CUIAutomation"))?;
+            let ctrl_view = uia.ControlViewCondition().map_err(err("control view"))?;
             let cache = uia.CreateCacheRequest().map_err(err("cache request"))?;
             for id in property::CACHED {
                 cache.AddProperty(UIA_PROPERTY_ID(id)).map_err(err("cache property"))?;
@@ -190,13 +265,29 @@ impl WinAx {
                 let _ = cache.AddProperty(UIA_PROPERTY_ID(id));
             }
             cache.SetTreeScope(TreeScope_Subtree).map_err(err("tree scope"))?;
-            cache
-                .SetTreeFilter(&uia.ControlViewCondition().map_err(err("control view"))?)
-                .map_err(err("tree filter"))?;
+            cache.SetTreeFilter(&ctrl_view).map_err(err("tree filter"))?;
+            let fast_cache = build_fast_cache(&uia, &ctrl_view);
+            let doc_cond = uia
+                .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_DocumentControlTypeId.0))
+                .ok();
+            let dialog_cond = uia
+                .CreatePropertyCondition(UIA_WindowIsModalPropertyId, &VARIANT::from(true))
+                .ok()
+                .map(|is_mod| {
+                    uia.CreatePropertyCondition(UIA_IsDialogPropertyId, &VARIANT::from(true))
+                        .ok()
+                        .and_then(|is_dlg| uia.CreateOrCondition(&is_mod, &is_dlg).ok())
+                        .unwrap_or(is_mod)
+                });
+            let control_walker = uia.ControlViewWalker().ok();
             Ok(WinAx {
                 background,
                 uia,
                 cache,
+                fast_cache,
+                doc_cond,
+                dialog_cond,
+                control_walker,
                 store: Vec::new(),
                 last: Vec::new(),
                 tree_cache: TreeCache::default(),
@@ -204,6 +295,60 @@ impl WinAx {
                 #[cfg(test)]
                 build_cache_calls: 0,
             })
+        }
+    }
+
+    /// Cheap (~3-15ms) check for whether any browser window now exposes either
+    /// a `Document` with at least one control-view child or an open dialog.
+    /// Called only AFTER an initial read saw a mid-navigation browser window.
+    fn browser_doc_ready(&self, target: TargetBinding, browser_hwnds: &[isize]) -> bool {
+        let (Some(doc_cond), Some(walker)) = (&self.doc_cond, &self.control_walker) else {
+            return true;
+        };
+        for &hwnd in browser_hwnds {
+            let (pid, root_hwnd) = probe::owner_of(probe::hwnd(hwnd));
+            if pid != target.pid {
+                continue;
+            }
+            // SAFETY: `root_hwnd` belongs to the bound target checked above.
+            let Ok(root) = (unsafe { self.uia.ElementFromHandle(probe::hwnd(root_hwnd)) }) else {
+                continue;
+            };
+            if let Ok(doc) = unsafe { root.FindFirst(TreeScope_Subtree, doc_cond) }
+                && unsafe { walker.GetFirstChildElement(&doc) }.is_ok()
+            {
+                return true;
+            }
+            // Safe to check dialog here: no populated document subtree exists yet.
+            if let Some(dialog_cond) = &self.dialog_cond
+                && unsafe { root.FindFirst(TreeScope_Subtree, dialog_cond) }.is_ok()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Poll cheaply until a navigating browser exposes document children or a
+    /// dialog, or until the nav wait cap / materialization deadline headroom
+    /// runs out. Returns `true` when it is worth running `BuildCache` again.
+    fn wait_for_browser_doc_ready(
+        &self,
+        target: TargetBinding,
+        browser_hwnds: &[isize],
+        nav_wait_until: Instant,
+        deadline: Option<Instant>,
+    ) -> bool {
+        loop {
+            let now = Instant::now();
+            let deadline_allows = deadline.is_none_or(|d| now + NAV_POLL_INTERVAL + NAV_BUILD_HEADROOM <= d);
+            if now >= nav_wait_until || !deadline_allows {
+                return false;
+            }
+            std::thread::sleep(NAV_POLL_INTERVAL.min(nav_wait_until.saturating_duration_since(now)));
+            if self.browser_doc_ready(target, browser_hwnds) {
+                return true;
+            }
         }
     }
 
@@ -289,7 +434,13 @@ impl WinAx {
                 },
                 is_password,
                 process_id: e.CachedProcessId().unwrap_or(0) as u32,
-                class_name: e.CachedClassName().map(|s| s.to_string()).unwrap_or_default(),
+                // `class_name` is only inspected on top-level roots and Window
+                // nodes (browser detection and Win32 `#32770` dialogs).
+                class_name: if depth == 0 || control_type == control::WINDOW {
+                    e.CachedClassName().map(|s| s.to_string()).unwrap_or_default()
+                } else {
+                    String::new()
+                },
                 is_dialog,
                 is_modal,
                 aria_role,
@@ -318,7 +469,7 @@ impl WinAx {
                             state.truncated = true;
                             break;
                         }
-                        if state.walk_deadline.is_some_and(|d| Instant::now() >= d) {
+                        if state.scanned % 64 == 0 && state.walk_deadline.is_some_and(|d| Instant::now() >= d) {
                             state.truncated = true;
                             state.timed_out = true;
                             break;
@@ -377,12 +528,29 @@ impl WinAx {
             .collect();
         let classes: Vec<(isize, &str)> = classes.iter().map(|(h, c)| (*h, c.as_str())).collect();
         let ax_hwnds = winlist::ax_windows(&classes);
+        let browser_hwnds: Vec<isize> = ax_hwnds
+            .iter()
+            .copied()
+            .filter(|&h| {
+                classes
+                    .iter()
+                    .find(|(ch, _)| *ch == h)
+                    .is_some_and(|(_, c)| uia::is_browser_window_class(c))
+            })
+            .collect();
+        let has_browser_window = !browser_hwnds.is_empty();
+        let required_coverage = uia::required_coverage(query_opts, has_browser_window);
+        let use_fast_for_browser =
+            !save_live && required_coverage == TreeCoverage::VisibleAndStructure && self.fast_cache.is_some();
         let cache_probe = if !save_live {
             let now = Instant::now();
             let epoch = self.current_epoch();
             let window_titles: Vec<(isize, String)> = ax_hwnds.iter().map(|&h| (h, probe::title(h))).collect();
             let key = TreeCacheKey::new(target, region, frame);
-            if let Some(hit) = self.tree_cache.get_mut(&key, epoch, &window_titles, now) {
+            if let Some(hit) = self
+                .tree_cache
+                .get_mut(&key, required_coverage, epoch, &window_titles, now)
+            {
                 if query_opts.read_values && !hit.has_values {
                     let pending = std::mem::take(&mut hit.pending_values);
                     let mut remaining = Vec::new();
@@ -415,6 +583,7 @@ impl WinAx {
         let mut state;
         let mut roots;
         let mut superset;
+        let mut built_coverage;
         loop {
             state = WalkState {
                 read_values: query_opts.read_values,
@@ -433,6 +602,7 @@ impl WinAx {
                 pending_values: Vec::new(),
             };
             roots = Vec::new();
+            built_coverage = TreeCoverage::Full;
             for &hwnd in &ax_hwnds {
                 if state.kept >= state.max_kept || state.scanned >= state.max_scanned {
                     state.truncated = true;
@@ -449,12 +619,19 @@ impl WinAx {
                 if pid != target.pid {
                     continue; // changed owner between the list and the read
                 }
+                let use_fast = use_fast_for_browser && browser_hwnds.contains(&hwnd);
+                let cache_req = if use_fast {
+                    built_coverage = TreeCoverage::VisibleAndStructure;
+                    self.fast_cache.as_ref().unwrap_or(&self.cache)
+                } else {
+                    &self.cache
+                };
                 #[cfg(test)]
                 {
                     self.build_cache_calls += 1;
                 }
                 // SAFETY: a window of the target, checked just above.
-                let root = match unsafe { self.uia.ElementFromHandleBuildCache(probe::hwnd(root), &self.cache) } {
+                let root = match unsafe { self.uia.ElementFromHandleBuildCache(probe::hwnd(root), cache_req) } {
                     Ok(r) => r,
                     Err(_) => continue, // closed between the list and the read
                 };
@@ -480,14 +657,21 @@ impl WinAx {
             if save_live || !nav_poll || !uia::is_navigating_browser(&roots, &superset) {
                 break;
             }
-            let now = Instant::now();
-            let deadline_allows = query_opts
-                .deadline
-                .is_none_or(|d| now + NAV_POLL_INTERVAL + NAV_BUILD_HEADROOM <= d);
-            if now >= nav_wait_until || !deadline_allows {
+            if has_browser_window
+                && !self.wait_for_browser_doc_ready(target, &browser_hwnds, nav_wait_until, query_opts.deadline)
+            {
                 break;
             }
-            std::thread::sleep(NAV_POLL_INTERVAL.min(nav_wait_until.saturating_duration_since(now)));
+            if !has_browser_window {
+                let now = Instant::now();
+                let deadline_allows = query_opts
+                    .deadline
+                    .is_none_or(|d| now + NAV_POLL_INTERVAL + NAV_BUILD_HEADROOM <= d);
+                if now >= nav_wait_until || !deadline_allows {
+                    break;
+                }
+                std::thread::sleep(NAV_POLL_INTERVAL.min(nav_wait_until.saturating_duration_since(now)));
+            }
         }
         if save_live {
             self.last = roots;
@@ -502,6 +686,7 @@ impl WinAx {
                 let has_values = state.pending_values.is_empty();
                 self.tree_cache.insert(
                     key,
+                    built_coverage,
                     epoch,
                     fresh_titles,
                     superset,
@@ -558,6 +743,7 @@ impl Accessibility for WinAx {
             deadline: None,
             outline: false,
             only_visible: false,
+            structure_only: false,
         };
         Ok(self.read_tree(target, region, frame, opts, true, false)?.nodes)
     }
@@ -580,6 +766,7 @@ impl Accessibility for WinAx {
             deadline: Some(Instant::now() + TABLE_TREE_BUDGET),
             outline: false,
             only_visible: true,
+            structure_only: false,
         };
         Ok(self.read_tree(target, region, frame, opts, false, false)?.nodes)
     }
@@ -973,6 +1160,7 @@ mod tests {
                 deadline: Some(Instant::now() + Duration::from_secs(4)),
                 outline: true,
                 only_visible: false,
+                structure_only: false,
             };
             let first = ax.tree_with_options(target, region, frame, outline_opts).unwrap();
             assert_eq!(ax.build_cache_calls, 1);
@@ -985,6 +1173,7 @@ mod tests {
                 deadline: Some(Instant::now() + Duration::from_secs(3)),
                 outline: false,
                 only_visible: true,
+                structure_only: false,
             };
             let visible = ax.tree_with_options(target, region, frame, visible_opts).unwrap();
             assert_eq!(ax.build_cache_calls, 1, "visible query must hit superset cache");
@@ -1018,6 +1207,7 @@ mod tests {
                 deadline: Some(Instant::now() + Duration::from_secs(3)),
                 outline: false,
                 only_visible: false,
+                structure_only: false,
             };
             let with_values = ax.tree_with_options(target, region, frame, values_opts).unwrap();
             assert_eq!(

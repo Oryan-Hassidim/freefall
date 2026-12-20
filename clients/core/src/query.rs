@@ -153,6 +153,35 @@ pub fn needs_values(q: &AxQuery) -> bool {
     q.text_contains.is_some() || q.text_contains_any.is_some() || q.roles.is_some() || q.only_interactive == Some(false)
 }
 
+/// Roles that a visible+structure OS tree cache (such as Windows UIA's
+/// integer-filtered `!IsOffscreen || HeadingLevel || LandmarkType || Table || Document || Window || Dialog`
+/// request) always includes even when offscreen.
+const STRUCTURE_ROLES: [&str; 12] = [
+    "heading",
+    "window",
+    "document",
+    "main",
+    "navigation",
+    "banner",
+    "contentinfo",
+    "complementary",
+    "region",
+    "form",
+    "table",
+    "search",
+];
+
+/// True when `q` asks exclusively for structural roles without a `within`
+/// container scope (for example `query_ui roles=heading`), so backends with a
+/// fast visible+structure tree filter can serve it without materializing every
+/// offscreen text/link leaf.
+pub fn is_structure_only(q: &AxQuery) -> bool {
+    q.within.is_none()
+        && q.roles
+            .as_ref()
+            .is_some_and(|roles| !roles.is_empty() && roles.iter().all(|r| STRUCTURE_ROLES.contains(&r.as_str())))
+}
+
 fn id_is(n: &AxNode, ids: &[&str]) -> bool {
     n.id.as_deref()
         .is_some_and(|id| ids.iter().any(|want| id.eq_ignore_ascii_case(want)))
@@ -1459,5 +1488,28 @@ mod tests {
             vec!["[h1] Albert Einstein", "[h2] Life and career", "[h2] Scientific career", "[h2] Legacy"],
             "truncated heading walk with >=4 main h1/h2 headings must prune h3 subheadings"
         );
+    }
+
+    #[test]
+    fn structure_only_detects_heading_and_landmark_role_queries() {
+        let mut q = query();
+        assert!(!is_structure_only(&q));
+
+        q.roles = Some(vec!["heading".into()]);
+        assert!(is_structure_only(&q));
+
+        q.roles = Some(vec!["heading".into(), "navigation".into(), "table".into()]);
+        assert!(is_structure_only(&q));
+
+        // Scoped `within` or mixed non-structural roles must not claim structure-only.
+        q.within = Some("Early life".into());
+        assert!(!is_structure_only(&q));
+
+        q.within = None;
+        q.roles = Some(vec!["heading".into(), "link".into()]);
+        assert!(!is_structure_only(&q));
+
+        q.roles = Some(Vec::new());
+        assert!(!is_structure_only(&q));
     }
 }
