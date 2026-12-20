@@ -478,6 +478,36 @@ def _labeled_query_lines(groups: list[tuple[dict, dict]], space: str) -> list[st
         offset += len(res.get("elements") or [])
     return out
 
+def _findings_digest(groups: list[tuple[dict, dict]], current_sigs: set[str]) -> list[str]:
+    """Compact memory of earlier query results: names/values only, capped,
+    so anti-oscillation memory does not resend raw element lines each turn."""
+    targeted = any(f for f, _r in groups)
+    out: list[str] = []
+    budget = 800
+    for filt, res in groups:
+        if repr(sorted(filt.items())) in current_sigs:
+            continue
+        if targeted and not filt:
+            continue  # default chrome dump, superseded by targeted queries
+        names: list[str] = []
+        for el in res.get("elements") or []:
+            for v in (el.get("name"), el.get("value")):
+                if v and v not in names and len(v) <= 60:
+                    names.append(v)
+            if len(names) >= 12:
+                break
+        if not names:
+            continue
+        tag = "outline" if filt.get("outline") else ",".join(filt.get("roles") or []) or filt.get("text_contains") or "query"
+        line = f"Earlier {tag}: " + "; ".join(names)
+        if len(line) > budget:
+            line = line[:budget]
+        budget -= len(line)
+        out.append(line)
+        if budget <= 0:
+            break
+    return ["Earlier findings (already queried, do not repeat):", *out] if out else []
+
 
 class Brain:
     # A mutating line, or a line a `point` returns, that is denied, declined
@@ -2432,24 +2462,10 @@ class Brain:
             dry_run=self.cfg.dry_run,
             space=self.space,
             elements=(
-                _labeled_query_lines(self._query_groups, self.space)
-                + (
-                    ["Earlier query matches (same screen, unchanged):"]
-                    + _labeled_query_lines(
-                        [
-                            (f, r)
-                            for f, r in self._carried_query_groups
-                            if repr(sorted(f.items()))
-                            not in {repr(sorted(cf.items())) for cf, _cr in self._query_groups}
-                        ],
-                        self.space,
-                    )[:40]
-                    if any(
-                        repr(sorted(f.items()))
-                        not in {repr(sorted(cf.items())) for cf, _cr in self._query_groups}
-                        for f, _r in self._carried_query_groups
-                    )
-                    else []
+                _labeled_query_lines(self._query_groups, self.space)[:35]
+                + _findings_digest(
+                    self._carried_query_groups,
+                    {repr(sorted(f.items())) for f, _r in self._query_groups},
                 )
                 if text_only
                 else table.lines(self.space)
@@ -2490,6 +2506,10 @@ class Brain:
             draw_visible=self.cfg.draw_visible,
             query_ui=self.query_ui is not None and not self.cfg.guide,
             text_only=text_only,
+            recipe=(
+                sum(1 for m in self._query_matches if m.get("role") in {"field","textarea","combobox","checkbox","radio"}) >= 2
+                or any(w in self.task.lower() for w in ("fill", "form", "submit", "sign up", "register"))
+            ),
         )
         messages = [Message("system", prompt), Message("user", context)]
         sent = "query, text-only" if text_only else f"{len(frame.jpeg) // 1024} KB"
@@ -3160,6 +3180,8 @@ class Brain:
                 # judges it; the planner's commands wait for the answer.
                 self._hold = asyncio.Event()
                 early = asyncio.create_task(self._early_done())
+            if self._turn_mutated:
+                self._carried_query_groups = []
             self._turn_mutated = False
             self._inspected = self._showed = self._refused_turn = False
             self._turn_strokes = self._stroke_points = 0

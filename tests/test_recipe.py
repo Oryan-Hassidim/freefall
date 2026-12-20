@@ -13,7 +13,7 @@ from freefall.act.executor import ExecResult
 from freefall.brain import Brain, BrainConfig
 from freefall.brain import loop as loop_mod
 from freefall.brain.loop import _redact_query_text
-from freefall.brain.prompt import QUERY_PROMPT
+from freefall.brain.prompt import RECIPE_PROMPT
 from freefall.capture.ring import FrameRing
 from freefall.clock import SessionClock
 from freefall.decide.fake import FakeDecider
@@ -199,8 +199,8 @@ def test_assertions_pass_and_fail_with_state():
 
 
 def test_recipe_prompt_and_log_redaction():
-    assert "recipe" in QUERY_PROMPT and 'await assert(closed(combobox("Country")));' in QUERY_PROMPT
-    assert "no variables, loops, conditionals or imports" in QUERY_PROMPT
+    assert "recipe" in RECIPE_PROMPT and 'await assert(closed(combobox("Country")));' in RECIPE_PROMPT
+    assert "no variables, loops, conditionals or imports" in RECIPE_PROMPT
     logged = _redact_query_text(FORM_RECIPE)
     assert "Dana Levi" not in logged and "Israel" not in logged and "<redacted>" in logged
     feedback = 'recipe result: FAILED\nstep 1 set(field("Name"), "Dana Levi"): ok'

@@ -185,6 +185,8 @@ def normalize_query_filter(raw: dict | None) -> dict:
         # Full-page outline: headings and landmarks below the fold are the
         # value, so do not viewport-limit outline by default.
         out["only_visible"] = False
+    if out.get("outline") and "max_results" not in raw:
+        raw = {**raw, "max_results": 24}
     for key, lo, hi in (("max_depth", 1, 32), ("max_results", 1, MAX_ELEMENTS), ("timeout_ms", 50, 5000)):
         value = raw.get(key, QUERY_DEFAULTS[key])
         if type(value) is not int or not lo <= value <= hi:
@@ -313,8 +315,11 @@ def query_lines(result: dict, space: str = "pixels") -> list[str]:
         if el.get("dialog"):
             line += f" in dialog {quote(el['dialog'][:PROMPT_VALUE_CHARS])}"
         if el.get("summary"):
-            line += f" ({el['summary']})"
-        out.append(f"{line} @{cx},{cy}")
+            line += f" ({el['summary'][:50]})"
+        if el["role"] in {"heading","text","navigation","main","document","region","banner","contentinfo","complementary","search","list","table","form","group","window"}:
+            out.append(line)
+        else:
+            out.append(f"{line} @{cx},{cy}")
     return out
 
 
@@ -408,7 +413,6 @@ class ElementTable:
             if el.get("layer"):
                 line += f" (in open {el['layer']})"
             out.append(f"{line} @{cx},{cy}")
-        return out
 
     def state_text(self, limit: int = 40) -> str:
         """Names and values for a decision question ("App state ...")."""

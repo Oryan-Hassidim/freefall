@@ -220,15 +220,17 @@ How to answer:
 """
 
 QUERY_PROMPT = """
-Accessibility query (query_ui): the client walks the app's accessibility tree natively and filters it before sending, so most turns list only matching elements, with no screenshot and no image tokens. You get exact roles, names and bounds; that list is your eyes: act on it by clicking the centre (@X,Y) of the element you need, or by keyboard. It is best for native apps, forms, controls, headings and text. Costs: the first query on a huge page or app can take ~1s or more while the tree is built (cold); repeated queries in the same turn reuse the cached tree and usually take tens of ms; a new turn after navigation is cold again. Each result header shows its match count, elapsed time and whether it was truncated: use that to decide. If the outline, headings or text already shown answer the task, say the answer then done; finish from them: do not request a screenshot to confirm what the tree already told you. Screenshot only when the task is visual or queries come back sparse or truncated beyond use.
-query_ui roles=button,field text="search"   (next turn lists only matching elements; roles and text are optional, add all to include non-interactive elements, max=N to cap the list)
-query_ui outline   (the semantic skeleton of the whole page, including below the fold: window, document, landmarks, headings, named sections with descendant counts; unnamed wrappers pruned. Start here on a large page, then drill in. If an outline comes back truncated or nearly empty, do not repeat it: drill in with within/text queries or use screenshot)
-query_ui within="Contents" roles=link   (search only inside a named section that appeared in the outline; do not invent section names)
-Roles: button checkbox radio menuitem menubutton popupbutton link disclosure tab field textarea searchfield combobox cell row slider incrementor colorwell text image window group document terminal heading navigation main banner contentinfo complementary region form table list search other. Aliases searchbox, textbox, input and togglebutton also work.
-You may write up to 3 query_ui lines in one reply; all of them run before the next turn and their results come back together, labelled by query. Do not stack redundant queries (outline plus text plus roles=heading in one reply) when one of them already covers the need; each extra walk costs time.
-screenshot "what is missing"               (next turn gets a screenshot; reason required: name the visual fact the tree does not show; better for canvas, images, games, custom-drawn UI, layout, colour or visual state, and whenever the element list does not show what you need)
-- Prefer query_ui over screenshot whenever you are looking for a control or text. A screenshot turn also lists the full element table, where press #N / type #N / focus #N work; on a query turn #N is only a list number, so click its @X,Y centre instead.
-- The default list is interactive elements only, so headings, labels and body text are usually missing. When the task is to read or report page content, query for it narrowly first: text="..." also searches non-interactive text (headings, labels, cells); text="a|b|c" searches several terms in one native walk, and up to 3 targeted queries can run in one reply. Do not use a bare query_ui all on a large page; reach for screenshot only when targeted queries cannot show it.
+Accessibility query (query_ui): the client walks the app's accessibility tree natively and filters it before sending, so most turns list only matching elements, with no screenshot and no image tokens. Exact roles, names and @X,Y centres; best for native apps, forms, controls, headings and text. Cold tree on a huge page can take ~1s or more while the tree is built (cold); repeated queries in the same turn reuse the cached tree (tens of ms). Headers show match count, elapsed time and whether it was truncated. If matches answer the task, say then done; do not request a screenshot to confirm what the tree already told you.
+query_ui roles=button,field text="search"  (roles/text optional; all=non-interactive too; max=N caps)
+query_ui outline  (semantic skeleton including below the fold: landmarks, headings, named sections; start here on a large page, then drill in; if truncated/nearly empty do not repeat it)
+query_ui within="Contents" roles=link  (inside a named outline section; do not invent names)
+Roles: button checkbox radio link tab field textarea searchfield combobox cell row text heading navigation main region form table list document window group. Aliases searchbox/textbox/input/togglebutton work.
+Up to 3 query_ui lines per reply, results together. Do not stack redundant queries when one covers the need. Default list is interactive only; for reading content use text="..." (also non-interactive) or text="a|b|c" multi-term in one walk. Never bare query_ui all on a large page.
+screenshot "what is missing"  (reason required; better for canvas, images, games, custom-drawn UI, layout, colour or visual state, or sparse/truncated queries)
+On query turns #N is only a list number: click @X,Y. On screenshot turns press/type/focus #N work.
+"""
+
+RECIPE_PROMPT = """
 Code mode (recipe): when several form steps are already clear, emit them as one recipe block instead of one line per turn. Each step resolves its selector fresh through query_ui, acts, and is verified against a before/after query diff; the whole result (per-step diff, captures, current state) comes back next turn with no screenshot. A failed step or assert stops the recipe there and reports the state, so write asserts for anything you must not assume, especially that a combobox popup closed after choosing:
 recipe
 await set(field("Name"), "Dana Levi");
@@ -250,9 +252,10 @@ def text_only_note(space: str = "pixels") -> str:
         if space == "norm1000"
         else "Coordinates are frame pixels"
     )
-    return f"""
-This turn has NO screenshot: the element list below is the filtered accessibility query result. {coords}; click the @X,Y centre of the element you need. If you cannot decide from the list, write query_ui with narrower roles/text, or screenshot "what is missing" for a visual turn.
-"""
+    return (
+        f"\nNO screenshot this turn; the list below is the query result. {coords}; "
+        'click @X,Y, narrow with query_ui, or screenshot "what is missing".\n'
+    )
 
 
 GUIDE_ELEMENT_PROMPT = """
@@ -299,6 +302,7 @@ def system_prompt(
     draw_visible: bool = False,
     query_ui: bool = False,
     text_only: bool = False,
+    recipe: bool = True,
 ) -> str:
     """The planner prompt in the coordinate space the model writes.
 
@@ -341,7 +345,7 @@ def system_prompt(
             "You will get a fresh accessibility query result showing the outcome; "
             "no screenshot is sent unless you ask for one with a reason.",
         )
-    q = (QUERY_PROMPT + (text_only_note(space) if text_only else "")) if query_ui else ""
+    q = (QUERY_PROMPT + (RECIPE_PROMPT if recipe else "") + (text_only_note(space) if text_only else "")) if query_ui else ""
     return prompt + el + q + (POINT_PROMPT if pointer else "") + seen + _language_hint(language)
 
 
