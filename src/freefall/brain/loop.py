@@ -551,6 +551,7 @@ class Brain:
         # succeeds, the turn is text-only: no screenshot, no full table.
         self.query_ui = query_ui
         self._query_filters: list[dict] = []  # planner's targeted filters for next turn (queued, max 3)
+        self._query_history: dict[str, int] = {}
         self._force_screenshot = False  # planner asked for a visual turn
         self._query_groups: list[tuple[dict, dict]] = []  # usable (filter, result) pairs this turn
         self._query_matches: list[dict] = []  # this turn's query matches, for the gate's hit test
@@ -1507,7 +1508,16 @@ class Brain:
                     self.feedback.append("At most 3 query_ui lines run per turn; the extra line was dropped.")
                     self._finish_timing(timing)
                     return
-                self._query_filters.append(cmd.args.get("filter") or {})
+                filt = cmd.args.get("filter") or {}
+                sig = repr(sorted(filt.items()))
+                seen = self._query_history.get(sig, 0)
+                self._query_history[sig] = seen + 1
+                if seen >= 1:
+                    self.feedback.append(
+                        "That exact query already ran; its results are above. "
+                        "Do not repeat it: say the answer and done, act, or query something different."
+                    )
+                self._query_filters.append(filt)
                 self._force_screenshot = False
                 timing.extra["verdict"] = "allow"
                 self.confirmed.append(f"{cmd.as_written} (ok)")
