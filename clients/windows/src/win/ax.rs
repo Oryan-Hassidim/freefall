@@ -25,24 +25,6 @@ use windows::Win32::UI::Accessibility::{
     ExpandCollapseState_PartiallyExpanded, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
     IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
     IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
-<<<<<<< HEAD
-    ToggleState_Indeterminate, ToggleState_Off, ToggleState_On, TreeScope_Subtree, UIA_AriaRolePropertyId,
-    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId,
-    UIA_CustomControlTypeId, UIA_DataGridControlTypeId, UIA_ExpandCollapseExpandCollapseStatePropertyId,
-    UIA_ExpandCollapsePatternId, UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_HelpTextPropertyId,
-    UIA_InvokePatternId, UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId,
-    UIA_LegacyIAccessiblePatternId, UIA_ListControlTypeId, UIA_NamePropertyId, UIA_PROPERTY_ID, UIA_PaneControlTypeId,
-    UIA_ProcessIdPropertyId, UIA_ProgressBarControlTypeId, UIA_ScrollBarControlTypeId,
-    UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_SeparatorControlTypeId,
-    UIA_TableControlTypeId, UIA_ThumbControlTypeId, UIA_TitleBarControlTypeId, UIA_TogglePatternId,
-    UIA_ToggleToggleStatePropertyId, UIA_ToolTipControlTypeId, UIA_TreeControlTypeId, UIA_ValuePatternId,
-    UIA_WindowIsModalPropertyId,
-};
-use windows::core::BSTR;
-
-use super::probe;
-use crate::uia::{self, Patterns, UiaAct, UiaElement, control, expand_collapse_state, property, toggle_state};
-=======
     ToggleState_Indeterminate, ToggleState_Off, ToggleState_On, TreeScope_Subtree, UIA_AriaPropertiesPropertyId,
     UIA_AriaRolePropertyId, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId,
     UIA_ControlTypePropertyId, UIA_CustomControlTypeId, UIA_DataGridControlTypeId,
@@ -62,7 +44,6 @@ use crate::uia::{
     self, InvalidationCounter, Patterns, TreeCache, TreeCacheKey, UiaAct, UiaElement, control, expand_collapse_state,
     property, toggle_state,
 };
->>>>>>> 2af5e83112f1fa51cd30442abc3a75f30482facd
 use crate::winlist;
 
 // The pure module's ids are the SDK's: checked when this compiles for Windows.
@@ -83,10 +64,7 @@ const _: () = {
     assert!(UIA_ToggleToggleStatePropertyId.0 == property::TOGGLE_STATE);
     assert!(UIA_IsDialogPropertyId.0 == property::IS_DIALOG);
     assert!(UIA_AriaRolePropertyId.0 == property::ARIA_ROLE);
-<<<<<<< HEAD
-=======
     assert!(UIA_AriaPropertiesPropertyId.0 == property::ARIA_PROPERTIES);
->>>>>>> 2af5e83112f1fa51cd30442abc3a75f30482facd
     assert!(ToggleState_Off.0 == toggle_state::OFF);
     assert!(ToggleState_On.0 == toggle_state::ON);
     assert!(ToggleState_Indeterminate.0 == toggle_state::INDETERMINATE);
@@ -605,40 +583,27 @@ impl Accessibility for WinAx {
 
 #[cfg(test)]
 mod tests {
-<<<<<<< HEAD
-    use std::sync::mpsc;
-
-=======
     use std::sync::{Mutex, mpsc};
     use std::time::Duration;
 
     use freefall_client_core::privacy::element_table;
->>>>>>> 2af5e83112f1fa51cd30442abc3a75f30482facd
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         BM_SETCHECK, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, BS_PUSHBUTTON, CB_ADDSTRING, CBS_DROPDOWNLIST,
         CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HMENU, MSG, PostMessageW, PostQuitMessage,
-<<<<<<< HEAD
-        RegisterClassW, SendMessageW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DESTROY, WNDCLASSW,
-        WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
-=======
         RegisterClassW, SendMessageW, SetWindowTextW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
         WM_DESTROY, WNDCLASSW, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
->>>>>>> 2af5e83112f1fa51cd30442abc3a75f30482facd
     };
     use windows::core::{PCWSTR, w};
 
     use super::*;
 
     const BST_CHECKED: usize = 1;
-<<<<<<< HEAD
-=======
     /// Serialize Win32 test windows owned by the test runner process so
     /// `probe::windows()` only observes one test window at a time.
     static TEST_WIN_LOCK: Mutex<()> = Mutex::new(());
->>>>>>> 2af5e83112f1fa51cd30442abc3a75f30482facd
 
     extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         match msg {
@@ -654,10 +619,7 @@ mod tests {
 
     #[test]
     fn cached_uia_reads_real_win32_control_states() {
-<<<<<<< HEAD
-=======
         let _guard = TEST_WIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
->>>>>>> 2af5e83112f1fa51cd30442abc3a75f30482facd
         let (tx, rx) = mpsc::channel::<isize>();
         let ui_thread = std::thread::spawn(move || {
             // SAFETY: creates a hidden (never shown) Win32 window for UIA testing.
@@ -831,8 +793,6 @@ mod tests {
             std::panic::resume_unwind(payload);
         }
     }
-<<<<<<< HEAD
-=======
 
     #[test]
     fn winax_tree_cache_reuses_build_cache_invalidates_and_preserves_save_live() {
@@ -994,5 +954,4 @@ mod tests {
             std::panic::resume_unwind(payload);
         }
     }
->>>>>>> 2af5e83112f1fa51cd30442abc3a75f30482facd
 }

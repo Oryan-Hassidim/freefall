@@ -219,34 +219,6 @@ pub fn parse_aria_properties(props: &str) -> AriaStates {
     out
 }
 
-/// UIA ToggleState enum values (`UIA_ToggleToggleStatePropertyId`).
-pub mod toggle_state {
-    pub const OFF: i32 = 0;
-    pub const ON: i32 = 1;
-    pub const INDETERMINATE: i32 = 2;
-}
-
-/// UIA ExpandCollapseState enum values (`UIA_ExpandCollapseExpandCollapseStatePropertyId`).
-pub mod expand_collapse_state {
-    pub const COLLAPSED: i32 = 0;
-    pub const EXPANDED: i32 = 1;
-    pub const PARTIALLY_EXPANDED: i32 = 2;
-    pub const LEAF_NODE: i32 = 3;
-}
-
-/// Whether a cached UIA ToggleState maps to the `checked` query state.
-pub fn is_checked(state: Option<i32>) -> bool {
-    state == Some(toggle_state::ON)
-}
-
-/// Whether a cached UIA ExpandCollapseState maps to the `expanded` query state.
-pub fn is_expanded(state: Option<i32>) -> bool {
-    matches!(
-        state,
-        Some(expand_collapse_state::EXPANDED | expand_collapse_state::PARTIALLY_EXPANDED)
-    )
-}
-
 /// The window class of a classic Win32 dialog box (MessageBox, the common
 /// dialogs, DialogBox).
 pub const DIALOG_CLASS: &str = "#32770";
@@ -679,15 +651,9 @@ fn to_ax_with_chrome(
         value: if e.is_password { None } else { e.value.clone() },
         enabled: e.is_enabled,
         focused: !e.is_password && e.has_keyboard_focus,
-<<<<<<< HEAD
-        selected: !e.is_password && e.is_selected,
-        checked: !e.is_password && is_checked(e.toggle_state),
-        expanded: !e.is_password && is_expanded(e.expand_collapse_state),
-=======
         selected,
         checked,
         expanded,
->>>>>>> 2af5e83112f1fa51cd30442abc3a75f30482facd
         secure: e.is_password,
         owner: start_time(e.process_id).map(|start_time| TargetBinding {
             pid: e.process_id,
@@ -1467,8 +1433,6 @@ mod tests {
             "password field is never listed"
         );
     }
-<<<<<<< HEAD
-=======
 
     #[test]
     fn parses_aria_properties_and_falls_back_for_div_aria_controls() {
@@ -1985,5 +1949,4 @@ mod tests {
         cache.insert(key.clone(), ep1, wins_v1.clone(), chrome_only_read, t0);
         assert_eq!(cache.get(&key, ep1, &wins_v1, t0 + Duration::from_millis(50)), None);
     }
->>>>>>> 2af5e83112f1fa51cd30442abc3a75f30482facd
 }
