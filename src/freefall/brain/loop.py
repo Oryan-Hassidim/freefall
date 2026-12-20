@@ -130,7 +130,7 @@ BACKGROUND_OPENED = (
 # Roles that keep keyboard focus once clicked or pressed (Return there
 # submits the field's form or does nothing; it presses no button).
 # "field" and "combobox": the roles the Rust clients (Windows, Linux) report.
-TEXT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "field", "combobox"}
+TEXT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "field", "textarea", "searchfield", "combobox"}
 
 # Code mode (recipe.py, protocol/code-mode-spec.md): one recipe block is
 # bounded as a whole, not just per step, and a `wait` step polls for its
@@ -444,13 +444,13 @@ def _redact_query_text(text: str) -> str:
     return "\n".join(out)
 
 
-def _labeled_query_lines(groups: list[tuple[dict, dict]], space: str) -> list[str]:
+def _labeled_query_lines(groups: list[tuple[dict, dict]], space: str, cap: int = 35) -> list[str]:
     """Match lines for one or more queued queries. Each group is headed
     by its cost report (match count, elapsed, truncated) so the planner
     can judge whether querying is paying off; with several queries the
     header also names the filter that produced it, so the planner can
     tell its tabs answer from its Bold answer. Ids run across groups."""
-    out: list[str] = []
+    rendered: list[tuple[str, list[str]]] = []
     offset = 0
     for filt, res in groups:
         label = "query"
@@ -469,13 +469,25 @@ def _labeled_query_lines(groups: list[tuple[dict, dict]], space: str) -> list[st
             if filt.get("only_interactive") is False:
                 bits.append("all")
             label = f"query {' '.join(bits) or 'default'}"
-        out.append(query_header(res, label))
         renumbered = {
             **res,
             "elements": [{**el, "id": offset + i + 1} for i, el in enumerate(res.get("elements") or [])],
         }
-        out.extend(query_lines(renumbered, space))
+        rendered.append((query_header(res, label), query_lines(renumbered, space)))
         offset += len(res.get("elements") or [])
+    if not rendered:
+        return []
+    avail = max(0, cap - len(rendered))
+    order = sorted(range(len(rendered)), key=lambda i: len(rendered[i][1]))
+    alloc = [0] * len(rendered)
+    for rem, idx in enumerate(order):
+        take = min(len(rendered[idx][1]), avail // (len(order) - rem))
+        alloc[idx] = take
+        avail -= take
+    out: list[str] = []
+    for (hdr, lines), n in zip(rendered, alloc):
+        out.append(hdr)
+        out.extend(lines[:n])
     return out
 
 def _findings_digest(groups: list[tuple[dict, dict]], current_sigs: set[str]) -> list[str]:
@@ -1525,7 +1537,6 @@ class Brain:
                 self._query_filters = []
                 timing.extra["verdict"] = "allow"
                 self.confirmed.append(f"{cmd.as_written} (ok)")
-                self.feedback.append("Next turn gets a screenshot.")
             elif self.query_ui is None:
                 timing.extra["verdict"] = "deny"
                 timing.extra["error"] = "query_ui unavailable"
@@ -2457,7 +2468,7 @@ class Brain:
             dry_run=self.cfg.dry_run,
             space=self.space,
             elements=(
-                _labeled_query_lines(self._query_groups, self.space)[:35]
+                _labeled_query_lines(self._query_groups, self.space, cap=35)
                 + _findings_digest(
                     self._carried_query_groups,
                     {repr(sorted(f.items())) for f, _r in self._query_groups},

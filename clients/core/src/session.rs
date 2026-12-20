@@ -204,10 +204,8 @@ impl<T: Transport> Client<T> {
     /// Answer a filtered `ax.query` (`query_ui`): filter natively in the
     /// client, send only compact matches. `app_name` is an assertion
     /// against the bound target; a mismatch reads nothing and names no
-    /// other app. A tree with no client content (empty or window-chrome only,
-    /// where `fallback_recommended` is set without error or truncation) gets
-    /// one short retry (Chromium/Electron build their accessibility tree
-    /// lazily on first touch).
+    /// other app. An empty tree gets one short retry (Chromium/Electron
+    /// build their accessibility tree lazily on first touch).
     fn answer_filtered_query(&mut self, q: &AxQuery, app: Option<String>) -> Result<(), String> {
         let t0 = Instant::now();
         let (materialize_budget, filter_budget) = crate::query::budgets(q.timeout_ms);
@@ -250,13 +248,12 @@ impl<T: Transport> Client<T> {
                 for attempt in 0..2 {
                     if attempt > 0 {
                         // Lazy tree: give it a moment, still inside the materialization deadline.
-                        const RETRY_BACKOFF: Duration = Duration::from_millis(200);
                         const MIN_RETRY_LEFT: Duration = Duration::from_millis(20);
                         let left = materialize_deadline.saturating_duration_since(Instant::now());
-                        if left <= MIN_RETRY_LEFT {
+                        if left < MIN_RETRY_LEFT {
                             break;
                         }
-                        std::thread::sleep(left.saturating_sub(MIN_RETRY_LEFT).min(RETRY_BACKOFF));
+                        std::thread::sleep(left.min(Duration::from_millis(50)));
                         if Instant::now() >= materialize_deadline {
                             break;
                         }
@@ -277,9 +274,10 @@ impl<T: Transport> Client<T> {
                                 // Never return a window-only outline on budget expiry without truncated=true.
                                 out.truncated = true;
                             }
-                            let retry = out.fallback_recommended
+                            let retry = out.matches.is_empty()
+                                && out.fallback_recommended
                                 && out.error.is_none()
-                                && !out.truncated
+                                && !read.truncated
                                 && !backend_timed_out
                                 && Instant::now() < materialize_deadline;
                             outcome = Some(out);
@@ -820,7 +818,10 @@ impl<T: Transport> Client<T> {
         if self.cfg.mode == Mode::Background
             && (matches!(action, AxAction::Focus)
                 || (matches!(action, AxAction::Press)
-                    && matches!(current.role.as_str(), "field" | "combobox" | "document")))
+                    && matches!(
+                        current.role.as_str(),
+                        "field" | "searchfield" | "combobox" | "document"
+                    )))
         {
             return Err(
                 "background_focus: focusing would steal the foreground in Background mode; use coordinates or Drive mode"

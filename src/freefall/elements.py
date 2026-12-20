@@ -223,6 +223,8 @@ def parse_query_result(data: dict, filt: dict) -> dict:
     if isinstance(frame, list) and len(frame) == 2 and all(_int(v) is not None and v > 0 for v in frame):
         fw, fh = frame
     roles = set(QUERY_ROLES) if filt.get("outline") else set(filt.get("roles") or QUERY_ROLES)
+    if "field" in roles:
+        roles.add("searchfield")
     out = []
     seen: set[int] = set()
     for m in matches:
@@ -413,6 +415,7 @@ class ElementTable:
             if el.get("layer"):
                 line += f" (in open {el['layer']})"
             out.append(f"{line} @{cx},{cy}")
+        return out
 
     def state_text(self, limit: int = 40) -> str:
         """Names and values for a decision question ("App state ...")."""

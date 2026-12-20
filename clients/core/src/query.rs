@@ -207,6 +207,42 @@ const SEMANTIC: [&str; 15] = [
     "group",
 ];
 
+/// Semantic container roles that `query_ui outline` can emit unnamed (or by
+/// role), so `within="main"` / `within="table"` / `within="navigation"` resolve
+/// even when the container carries no accessible name.
+const WITHIN_ROLES: [&str; 13] = [
+    "window",
+    "document",
+    "terminal",
+    "navigation",
+    "main",
+    "banner",
+    "contentinfo",
+    "complementary",
+    "region",
+    "form",
+    "table",
+    "list",
+    "search",
+];
+
+fn heading_level(m: &AxQueryElement) -> Option<u8> {
+    if m.role != "heading" {
+        return None;
+    }
+    let rest = m.name.as_deref()?.strip_prefix("[h")?;
+    let end = rest.find(']')?;
+    rest[..end].parse::<u8>().ok()
+}
+
+fn heading_priority(m: &AxQueryElement) -> u8 {
+    match heading_level(m) {
+        Some(1 | 2) => 0,
+        Some(n) => n.saturating_sub(2).min(4),
+        None => 0,
+    }
+}
+
 fn node_name(n: &AxNode) -> Option<String> {
     [&n.title, &n.label, &n.placeholder]
         .into_iter()
@@ -216,7 +252,10 @@ fn node_name(n: &AxNode) -> Option<String> {
 }
 
 fn find_within<'a>(roots: &[&'a AxNode], needle: &str, binding: TargetBinding) -> Option<&'a AxNode> {
-    let needle = needle.to_lowercase();
+    let needle = needle.trim().to_lowercase();
+    if needle.is_empty() {
+        return None;
+    }
     let mut best: Option<(u8, &AxNode)> = None;
     let mut stack: Vec<&AxNode> = roots.iter().rev().copied().collect();
     while let Some(n) = stack.pop() {
@@ -226,24 +265,33 @@ fn find_within<'a>(roots: &[&'a AxNode], needle: &str, binding: TargetBinding) -
         if n.children.is_empty() {
             continue;
         }
-        if let Some(name) = node_name(n) {
+        // Exact name (0) > exact semantic container role (1) > prefix name (2) >
+        // substring name (3), keeping `within="main"` on `<main>` rather than `"Main menu"`.
+        let name_rank = node_name(n).and_then(|name| {
             let lower = name.to_lowercase();
-            let rank = if lower == needle {
+            if lower == needle {
                 Some(0)
             } else if lower.starts_with(&needle) {
-                Some(1)
-            } else if lower.contains(&needle) {
                 Some(2)
+            } else if lower.contains(&needle) {
+                Some(3)
             } else {
                 None
-            };
-            if let Some(rank) = rank {
-                if best.is_none_or(|(r, _)| rank < r) {
-                    best = Some((rank, n));
-                }
-                if rank == 0 {
-                    break;
-                }
+            }
+        });
+        let role_rank = (!n.chrome
+            && ((WITHIN_ROLES.contains(&n.role.as_str()) && n.role == needle) || (n.dialog && needle == "dialog")))
+            .then_some(1);
+        let rank = match (name_rank, role_rank) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        if let Some(rank) = rank {
+            if best.is_none_or(|(r, _)| rank < r) {
+                best = Some((rank, n));
+            }
+            if rank == 0 {
+                break;
             }
         }
         stack.extend(n.children.iter().rev());
@@ -289,6 +337,10 @@ fn is_outline_semantic(n: &AxNode, name: Option<&str>) -> bool {
             && (name.is_some() || matches!(n.role.as_str(), "window" | "document" | "main")))
 }
 
+fn is_aux_landmark(role: &str) -> bool {
+    matches!(role, "navigation" | "banner" | "contentinfo" | "complementary")
+}
+
 fn run_outline(
     roots: &[&AxNode],
     binding: TargetBinding,
@@ -297,12 +349,14 @@ fn run_outline(
     deadline: Instant,
 ) -> QueryOutcome {
     let mut matches: Vec<AxQueryElement> = Vec::new();
+    let mut match_aux: Vec<bool> = Vec::new();
     let mut truncated = false;
     let mut timed_out = false;
     let mut visited = 0usize;
-    // (node, semantic depth, dialog text)
-    let mut stack: Vec<(&AxNode, u32, Option<String>)> = roots.iter().rev().map(|n| (*n, 0, None)).collect();
-    while let Some((n, depth, dialog)) = stack.pop() {
+    // (node, semantic depth, dialog text, inside navigation/banner/footer/aside)
+    let mut stack: Vec<(&AxNode, u32, Option<String>, bool)> =
+        roots.iter().rev().map(|n| (*n, 0, None, false)).collect();
+    while let Some((n, depth, dialog, in_aux)) = stack.pop() {
         visited += 1;
         if visited > MAX_VISITED_OUTLINE {
             truncated = true;
@@ -319,6 +373,11 @@ fn run_outline(
         let name = node_name(n);
         let semantic = is_outline_semantic(n, name.as_deref());
         let child_depth = if semantic { depth + 1 } else { depth };
+        let child_aux = if n.role == "main" {
+            false
+        } else {
+            in_aux || is_aux_landmark(&n.role)
+        };
         let child_dialog = if n.dialog {
             Some(dialog_text(n, binding))
                 .filter(|t| !t.is_empty())
@@ -327,11 +386,22 @@ fn run_outline(
             dialog.clone()
         };
         if semantic {
-            if matches.len() >= max_results.saturating_mul(4) {
+            if matches.len() >= max_results.saturating_mul(4).max(200) {
                 truncated = true;
                 break;
             }
             let visible = n.rect[2] > 0 && n.rect[3] > 0;
+            let elem_depth = if n.role == "heading" {
+                name.as_deref()
+                    .and_then(|s| s.strip_prefix("[h"))
+                    .and_then(|r| r.split_once(']'))
+                    .and_then(|(num, _)| num.parse::<u32>().ok())
+                    .map(|lvl| depth + lvl.saturating_sub(1))
+                    .unwrap_or(depth)
+            } else {
+                depth
+            };
+            match_aux.push(in_aux);
             matches.push(AxQueryElement {
                 id: matches.len() as u32 + 1,
                 role: if n.dialog && n.role == "group" {
@@ -349,7 +419,7 @@ fn run_outline(
                 bounds: n.rect,
                 states: node_states(n, visible),
                 supported_actions: actions(&n.role),
-                depth: Some(depth),
+                depth: Some(elem_depth),
                 summary: descendant_summary(n, binding),
             });
             let _ = frame;
@@ -359,7 +429,7 @@ fn run_outline(
                 .iter()
                 .rev()
                 .filter(|c| !c.children.is_empty() || is_outline_semantic(c, node_name(c).as_deref()))
-                .map(|c| (c, child_depth, child_dialog.clone())),
+                .map(|c| (c, child_depth, child_dialog.clone(), child_aux)),
         );
     }
     if Instant::now() >= deadline {
@@ -375,20 +445,48 @@ fn run_outline(
     // reach content stays usable, honestly marked truncated.
     if matches.len() > max_results {
         truncated = true;
-        // Prioritize content-bearing skeleton nodes over chrome/landmark
-        // repetition when capped, preserving document order within tiers.
-        let tier = |r: &str| match r {
+        // Prioritize content-bearing skeleton nodes and main-content top-level
+        // headings ([h1]/[h2]) over sidebar/nav headings, deeper sub-headings,
+        // and chrome/landmark repetition, preserving document order within tiers.
+        let tier = |m: &AxQueryElement, aux: bool| match m.role.as_str() {
             "window" | "document" | "main" => 0,
-            "heading" | "table" => 1,
-            "navigation" | "form" | "search" => 2,
-            _ => 3,
+            "heading" if aux => 3,
+            "heading" => match heading_level(m) {
+                Some(1 | 2) | None => 1,
+                Some(_) => 3,
+            },
+            "table" | "navigation" | "form" | "search" => 2,
+            _ => 4,
         };
-        let mut indexed: Vec<(usize, AxQueryElement)> = matches.into_iter().enumerate().collect();
-        indexed.sort_by_key(|(i, m)| (tier(&m.role), *i));
+        let mut indexed: Vec<(usize, AxQueryElement, bool)> = matches
+            .into_iter()
+            .zip(match_aux)
+            .enumerate()
+            .map(|(i, (m, aux))| (i, m, aux))
+            .collect();
+        // Avoid lopsided outlines that include a few [h3]+ sub-headings from
+        // only the first section while omitting the rest: when top-level
+        // headings already populate the skeleton and [h3]+ would be cut off,
+        // drop the partial deeper heading level (truncated stays true).
+        let top_headings = indexed
+            .iter()
+            .filter(|(_, m, aux)| m.role == "heading" && !aux && matches!(heading_level(m), Some(1 | 2)))
+            .count();
+        let higher_count = indexed.iter().filter(|(_, m, aux)| tier(m, *aux) < 3).count();
+        let deep_headings = indexed
+            .iter()
+            .filter(|(_, m, aux)| m.role == "heading" && !aux && heading_level(m).is_some_and(|l| l >= 3))
+            .count();
+        if top_headings >= 4 && higher_count + deep_headings > max_results {
+            indexed.retain(|(_, m, aux)| !(m.role == "heading" && !aux && heading_level(m).is_some_and(|l| l >= 3)));
+        }
+        indexed.sort_by_key(|(i, m, aux)| (tier(m, *aux), *i));
         indexed.truncate(max_results);
-        indexed.sort_by_key(|(i, _)| *i);
-        matches = indexed.into_iter().map(|(_, m)| m).collect();
-        for (i, m) in matches.iter_mut().enumerate() { m.id = i as u32 + 1; }
+        indexed.sort_by_key(|(i, _, _)| *i);
+        matches = indexed.into_iter().map(|(_, m, _)| m).collect();
+        for (i, m) in matches.iter_mut().enumerate() {
+            m.id = i as u32 + 1;
+        }
     }
     let contentless = matches.iter().all(|m| matches!(m.role.as_str(), "window" | "document"));
     let error = if matches.is_empty() {
@@ -443,6 +541,7 @@ pub fn run_query(
         .map(|t| t.to_lowercase())
         .collect();
     let mut matches: Vec<AxQueryElement> = Vec::new();
+    let mut match_aux: Vec<bool> = Vec::new();
     let mut ranks: Vec<(u8, usize)> = Vec::new();
     let mut truncated = false;
     let mut timed_out = false;
@@ -454,11 +553,16 @@ pub fn run_query(
     let mut visited = 0usize;
     // Each node with its nearest named ancestor and the dialog text it sits
     // in, as in the element table: the safety gate reads both.
-    type Item<'a> = (&'a AxNode, usize, Option<String>, Option<String>, bool, bool);
-    let mut stack: Vec<Item> = roots.iter().rev().map(|n| (n, 0, None, None, false, false)).collect();
-    while let Some((n, depth, ancestor, dialog, under_chrome, caption_siblings)) = stack.pop() {
+    type Item<'a> = (&'a AxNode, usize, Option<String>, Option<String>, bool, bool, bool, bool);
+    let mut stack: Vec<Item> = roots
+        .iter()
+        .rev()
+        .map(|n| (n, 0, None, None, false, false, false, false))
+        .collect();
+    let max_visited = if !only_visible { MAX_VISITED_OUTLINE } else { MAX_VISITED };
+    while let Some((n, depth, ancestor, dialog, under_chrome, caption_siblings, in_aux, in_document)) = stack.pop() {
         visited += 1;
-        if visited > MAX_VISITED {
+        if visited > max_visited {
             truncated = true;
             break;
         }
@@ -485,9 +589,23 @@ pub fn run_query(
             if !chrome {
                 relevant += 1;
             }
-            let role_ok = q.roles.as_ref().is_none_or(|roles| roles.iter().any(|r| r == &n.role));
+            let role_ok = q.roles.as_ref().is_none_or(|roles| {
+                roles
+                    .iter()
+                    .any(|r| r == &n.role || (r == "field" && n.role == "searchfield"))
+            });
             let rank = if needles.is_empty() {
-                Some((2, 0))
+                if q.roles.is_none() {
+                    if in_document {
+                        Some((0, 0))
+                    } else if n.role == "document" {
+                        Some((1, 0))
+                    } else {
+                        Some((2, 0))
+                    }
+                } else {
+                    Some((2, 0))
+                }
             } else {
                 let fields: Vec<String> = [&n.title, &n.label, &n.placeholder, &n.id, &n.value]
                     .into_iter()
@@ -524,12 +642,24 @@ pub fn run_query(
                     break;
                 }
                 ranks.push(rank);
+                match_aux.push(in_aux);
                 let states = node_states(n, visible);
                 let clipped = |v: &Option<String>| v.as_deref().map(clip).filter(|s| !s.is_empty());
+                let clipped_name = name.as_deref().map(clip).filter(|s| !s.is_empty());
+                let heading_depth = if n.role == "heading" {
+                    clipped_name
+                        .as_deref()
+                        .and_then(|s| s.strip_prefix("[h"))
+                        .and_then(|r| r.split_once(']'))
+                        .and_then(|(num, _)| num.parse::<u32>().ok())
+                        .map(|lvl| lvl.saturating_sub(1))
+                } else {
+                    None
+                };
                 matches.push(AxQueryElement {
                     id: matches.len() as u32 + 1,
                     role: n.role.clone(),
-                    name: name.as_deref().map(clip).filter(|s| !s.is_empty()),
+                    name: clipped_name,
                     label: clipped(&n.label).filter(|v| Some(v) != name.as_ref()),
                     placeholder: clipped(&n.placeholder).filter(|v| Some(v) != name.as_ref()),
                     // Windows stores UIA help text in `label`; Linux stores
@@ -546,7 +676,7 @@ pub fn run_query(
                     bounds: n.rect,
                     states,
                     supported_actions: actions(&n.role),
-                    depth: None,
+                    depth: heading_depth,
                     summary: None,
                 });
             }
@@ -565,6 +695,12 @@ pub fn run_query(
             let own_dialog = n.dialog.then(|| dialog_text(n, binding)).filter(|t| !t.is_empty());
             let child_dialog = own_dialog.or(dialog);
             let child_caption_siblings = has_caption_siblings(&n.children);
+            let child_aux = if n.role == "main" {
+                false
+            } else {
+                in_aux || is_aux_landmark(&n.role)
+            };
+            let child_in_document = in_document || n.role == "document";
             stack.extend(n.children.iter().rev().map(|c| {
                 (
                     c,
@@ -573,6 +709,8 @@ pub fn run_query(
                     child_dialog.clone(),
                     next_under_chrome,
                     child_caption_siblings,
+                    child_aux,
+                    child_in_document,
                 )
             }));
         } else if !n.children.is_empty() {
@@ -590,14 +728,47 @@ pub fn run_query(
     // control (e.g. text "close") is a success, not a fallback case. A
     // chrome-only tree under any other query still recommends vision.
     if matches.len() > max_results {
-        let mut paired: Vec<((u8, usize), AxQueryElement)> = ranks.into_iter().zip(matches).collect();
-        paired.sort_by_key(|(rank, _)| *rank);
-        paired.truncate(max_results);
-        matches = paired.into_iter().map(|(_, m)| m).collect();
+        if needles.is_empty() && matches.iter().any(|m| heading_level(m).is_some()) {
+            let mut indexed: Vec<(usize, AxQueryElement, bool)> = matches
+                .into_iter()
+                .zip(match_aux)
+                .enumerate()
+                .map(|(i, (m, aux))| (i, m, aux))
+                .collect();
+            let top_main = indexed
+                .iter()
+                .filter(|(_, m, aux)| !aux && heading_priority(m) == 0)
+                .count();
+            if top_main >= 4 && top_main <= max_results {
+                // Stop cleanly at the complete h1/h2 tier rather than filling
+                // leftover slots with a lopsided slice of Section 1's h3s.
+                indexed.retain(|(_, m, aux)| !aux && heading_priority(m) == 0);
+            } else {
+                indexed.sort_by_key(|(i, m, aux)| (heading_priority(m) + if *aux { 4 } else { 0 }, *i));
+                indexed.truncate(max_results);
+                indexed.sort_by_key(|(i, _, _)| *i);
+            }
+            matches = indexed.into_iter().map(|(_, m, _)| m).collect();
+        } else {
+            let mut paired: Vec<((u8, usize), AxQueryElement)> = ranks.into_iter().zip(matches).collect();
+            paired.sort_by_key(|(rank, _)| *rank);
+            paired.truncate(max_results);
+            matches = paired.into_iter().map(|(_, m)| m).collect();
+        }
         for (i, m) in matches.iter_mut().enumerate() {
             m.id = i as u32 + 1;
         }
         truncated = true;
+    } else if q.roles.is_none() && needles.is_empty() && ranks.iter().any(|r| r.0 == 0) && ranks.iter().any(|r| r.0 > 0)
+    {
+        // In a browser default interactive dump, list webpage controls inside
+        // <document> ahead of browser toolbar/tab chrome even when uncapped.
+        let mut paired: Vec<((u8, usize), AxQueryElement)> = ranks.into_iter().zip(matches).collect();
+        paired.sort_by_key(|(rank, _)| *rank);
+        matches = paired.into_iter().map(|(_, m)| m).collect();
+        for (i, m) in matches.iter_mut().enumerate() {
+            m.id = i as u32 + 1;
+        }
     }
     let explicit_hit = !needles.is_empty() && !matches.is_empty();
     let fallback_recommended = error.is_some() || (relevant == 0 && !explicit_hit);
@@ -1138,5 +1309,116 @@ mod tests {
             .find(|m| m.name.as_deref() == Some("HiddenSize"))
             .unwrap();
         assert_eq!(hidden.states, ["enabled"]);
+    }
+
+    #[test]
+    fn outline_prioritizes_top_level_headings_over_deep_subheadings_when_capped() {
+        let mut doc = node("document", "Albert Einstein - Wikipedia", [0, 80, 1280, 720]);
+        let mut main = node("main", "", [100, 100, 1000, 600]);
+        main.children.push(node("heading", "[h1] Albert Einstein", [120, 120, 400, 40]));
+        main.children.push(node("heading", "[h2] Life and career", [120, 200, 400, 30]));
+        for i in 1..=12 {
+            main.children.push(node("heading", &format!("[h3] Life sub {i}"), [120, 240 + i * 30, 400, 24]));
+        }
+        main.children.push(node("heading", "[h2] Scientific career", [120, 700, 400, 30]));
+        for i in 1..=12 {
+            main.children.push(node("heading", &format!("[h3] Science sub {i}"), [120, 740 + i * 30, 400, 24]));
+        }
+        main.children.push(node("heading", "[h2] Legacy", [120, 1200, 400, 30]));
+        doc.children.push(main);
+        let mut root = node("window", "Albert Einstein - Wikipedia - Microsoft Edge", [0, 0, 1280, 800]);
+        root.children.push(doc);
+
+        let mut q = query();
+        q.outline = Some(true);
+        q.max_results = Some(24);
+        let out = run(&[root], &q);
+        assert!(out.truncated);
+        assert!(out.matches.len() <= 24);
+        let names: Vec<&str> = out.matches.iter().filter_map(|m| m.name.as_deref()).collect();
+        assert!(names.contains(&"[h1] Albert Einstein"), "got {names:?}");
+        assert!(names.contains(&"[h2] Life and career"), "got {names:?}");
+        assert!(names.contains(&"[h2] Scientific career"), "got {names:?}");
+        assert!(names.contains(&"[h2] Legacy"), "h2 Legacy must not be crowded out by h3s: {names:?}");
+        assert!(
+            !names.iter().any(|n| n.starts_with("[h3]")),
+            "partial h3 tier must not pad outline when h1/h2 skeleton is complete: {names:?}"
+        );
+        let pos = |needle: &str| names.iter().position(|n| *n == needle).unwrap();
+        assert!(pos("[h1] Albert Einstein") < pos("[h2] Life and career"));
+        assert!(pos("[h2] Life and career") < pos("[h2] Scientific career"));
+        assert!(pos("[h2] Scientific career") < pos("[h2] Legacy"));
+    }
+
+    #[test]
+    fn heading_query_prioritizes_top_level_headings_and_resolves_within_main() {
+        let mut doc = node("document", "Albert Einstein - Wikipedia", [0, 80, 1280, 720]);
+        let mut nav = node("navigation", "Contents", [0, 100, 200, 600]);
+        nav.children.push(node("heading", "[h2] Contents", [10, 110, 150, 24]));
+        let mut main = node("main", "", [220, 100, 1000, 600]);
+        main.children.push(node("heading", "[h1] Albert Einstein", [240, 120, 400, 40]));
+        main.children.push(node("heading", "[h2] Life and career", [240, 200, 400, 30]));
+        for i in 1..=10 {
+            main.children.push(node("heading", &format!("[h3] Sub {i}"), [240, 240 + i * 30, 400, 24]));
+        }
+        main.children.push(node("heading", "[h2] Scientific career", [240, 700, 400, 30]));
+        main.children.push(node("heading", "[h2] Legacy", [240, 900, 400, 30]));
+        doc.children = vec![nav, main];
+        let mut root = node("window", "Albert Einstein - Wikipedia - Microsoft Edge", [0, 0, 1280, 800]);
+        root.children.push(doc);
+
+        let mut q = query();
+        q.roles = Some(vec!["heading".into()]);
+        q.only_visible = Some(false);
+        q.only_interactive = Some(false);
+        q.max_results = Some(4);
+        let out = run(std::slice::from_ref(&root), &q);
+        assert!(out.truncated);
+        let names: Vec<&str> = out.matches.iter().filter_map(|m| m.name.as_deref()).collect();
+        assert_eq!(
+            names,
+            vec!["[h1] Albert Einstein", "[h2] Life and career", "[h2] Scientific career", "[h2] Legacy"],
+            "main h1/h2 headings must outrank sidebar nav headings and h3 subheadings"
+        );
+
+        let mut q_main = q.clone();
+        q_main.within = Some("main".into());
+        let out_main = run(&[root], &q_main);
+        let main_names: Vec<&str> = out_main.matches.iter().filter_map(|m| m.name.as_deref()).collect();
+        assert!(!main_names.contains(&"[h2] Contents"), "within=main excludes sidebar: {main_names:?}");
+        assert!(main_names.contains(&"[h2] Life and career"), "got {main_names:?}");
+        assert!(main_names.contains(&"[h2] Scientific career"), "got {main_names:?}");
+        assert!(main_names.contains(&"[h2] Legacy"), "got {main_names:?}");
+    }
+
+    #[test]
+    fn default_interactive_dump_prioritizes_document_controls_and_searchfield_matches_field() {
+        let mut root = node("window", "Wikipedia - Microsoft Edge", [0, 0, 1280, 900]);
+        for i in 1..=25 {
+            root.children.push(node("button", &format!("Chrome {i}"), [10 * i, 20, 30, 24]));
+        }
+        let mut doc = node("document", "Wikipedia", [0, 80, 1280, 820]);
+        doc.children.push(node("searchfield", "Search Wikipedia", [400, 140, 300, 30]));
+        doc.children.push(node("button", "Search", [710, 140, 60, 30]));
+        root.children.push(doc);
+
+        let mut q = query();
+        q.max_results = Some(10);
+        let out = run(std::slice::from_ref(&root), &q);
+        assert_eq!(out.matches[0].name.as_deref(), Some("Search Wikipedia"));
+        assert_eq!(out.matches[0].role, "searchfield");
+        assert_eq!(out.matches[1].name.as_deref(), Some("Search"));
+
+        let mut q_sf = query();
+        q_sf.roles = Some(vec!["searchfield".into()]);
+        let out_sf = run(std::slice::from_ref(&root), &q_sf);
+        assert_eq!(out_sf.matches.len(), 1);
+        assert_eq!(out_sf.matches[0].name.as_deref(), Some("Search Wikipedia"));
+
+        let mut q_f = query();
+        q_f.roles = Some(vec!["field".into()]);
+        let out_f = run(&[root], &q_f);
+        assert_eq!(out_f.matches.len(), 1);
+        assert_eq!(out_f.matches[0].role, "searchfield");
     }
 }
