@@ -492,8 +492,10 @@ def _findings_digest(groups: list[tuple[dict, dict]], current_sigs: set[str]) ->
         names: list[str] = []
         for el in res.get("elements") or []:
             for v in (el.get("name"), el.get("value")):
-                if v and v not in names and len(v) <= 60:
-                    names.append(v)
+                if v and len(v) <= 60:
+                    tagged = f"{el.get('role')}:{v}"
+                    if tagged not in names:
+                        names.append(tagged)
             if len(names) >= 12:
                 break
         if not names:

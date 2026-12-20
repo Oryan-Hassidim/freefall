@@ -186,7 +186,7 @@ def normalize_query_filter(raw: dict | None) -> dict:
         # value, so do not viewport-limit outline by default.
         out["only_visible"] = False
     if out.get("outline") and "max_results" not in raw:
-        raw = {**raw, "max_results": 24}
+        raw = {**raw, "max_results": 40}
     for key, lo, hi in (("max_depth", 1, 32), ("max_results", 1, MAX_ELEMENTS), ("timeout_ms", 50, 5000)):
         value = raw.get(key, QUERY_DEFAULTS[key])
         if type(value) is not int or not lo <= value <= hi:
