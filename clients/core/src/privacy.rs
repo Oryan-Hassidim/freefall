@@ -202,6 +202,10 @@ pub struct AxNode {
     pub id: Option<String>,
     pub value: Option<String>,
     pub enabled: bool,
+    pub focused: bool,
+    pub selected: bool,
+    pub checked: bool,
+    pub expanded: bool,
     /// Password or other protected text: never listed, nor anything under it.
     pub secure: bool,
     pub owner: Option<TargetBinding>,

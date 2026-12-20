@@ -95,33 +95,72 @@ pub mod property {
     pub const PROCESS_ID: i32 = 30002;
     pub const CONTROL_TYPE: i32 = 30003;
     pub const NAME: i32 = 30005;
+    pub const HAS_KEYBOARD_FOCUS: i32 = 30008;
     pub const IS_ENABLED: i32 = 30010;
     pub const AUTOMATION_ID: i32 = 30011;
     pub const HELP_TEXT: i32 = 30013;
     pub const IS_PASSWORD: i32 = 30019;
     pub const CLASS_NAME: i32 = 30012;
+    /// ExpandCollapsePattern.ExpandCollapseState.
+    pub const EXPAND_COLLAPSE_STATE: i32 = 30070;
     /// WindowPattern.IsModal.
     pub const WINDOW_IS_MODAL: i32 = 30077;
+    /// SelectionItemPattern.IsSelected.
+    pub const SELECTION_ITEM_IS_SELECTED: i32 = 30079;
+    /// TogglePattern.ToggleState.
+    pub const TOGGLE_STATE: i32 = 30086;
     /// Windows 10 1809 and later; added to the cache request when the
     /// system knows it (an older one refuses the id).
     pub const IS_DIALOG: i32 = 30174;
     /// UIA_AriaRolePropertyId: "heading", "navigation", "main", ... in browsers.
     pub const ARIA_ROLE: i32 = 30101;
 
-    pub const CACHED: [i32; 8] = [
+    pub const CACHED: [i32; 12] = [
         BOUNDING_RECTANGLE,
         PROCESS_ID,
         CONTROL_TYPE,
         NAME,
+        HAS_KEYBOARD_FOCUS,
         IS_ENABLED,
         AUTOMATION_ID,
         HELP_TEXT,
         IS_PASSWORD,
+        EXPAND_COLLAPSE_STATE,
+        SELECTION_ITEM_IS_SELECTED,
+        TOGGLE_STATE,
     ];
 
     /// Cached too, each only when the system accepts it: they tell a dialog
     /// (`uia::is_dialog`), and an unknown one reads as "not a dialog".
     pub const DIALOG: [i32; 4] = [CLASS_NAME, WINDOW_IS_MODAL, IS_DIALOG, ARIA_ROLE];
+}
+
+/// UIA ToggleState enum values (`UIA_ToggleToggleStatePropertyId`).
+pub mod toggle_state {
+    pub const OFF: i32 = 0;
+    pub const ON: i32 = 1;
+    pub const INDETERMINATE: i32 = 2;
+}
+
+/// UIA ExpandCollapseState enum values (`UIA_ExpandCollapseExpandCollapseStatePropertyId`).
+pub mod expand_collapse_state {
+    pub const COLLAPSED: i32 = 0;
+    pub const EXPANDED: i32 = 1;
+    pub const PARTIALLY_EXPANDED: i32 = 2;
+    pub const LEAF_NODE: i32 = 3;
+}
+
+/// Whether a cached UIA ToggleState maps to the `checked` query state.
+pub fn is_checked(state: Option<i32>) -> bool {
+    state == Some(toggle_state::ON)
+}
+
+/// Whether a cached UIA ExpandCollapseState maps to the `expanded` query state.
+pub fn is_expanded(state: Option<i32>) -> bool {
+    matches!(
+        state,
+        Some(expand_collapse_state::EXPANDED | expand_collapse_state::PARTIALLY_EXPANDED)
+    )
 }
 
 /// The window class of a classic Win32 dialog box (MessageBox, the common
@@ -176,6 +215,14 @@ pub struct UiaElement {
     /// ValuePattern.Value; never read for password fields.
     pub value: Option<String>,
     pub is_enabled: bool,
+    /// UIA_HasKeyboardFocusPropertyId.
+    pub has_keyboard_focus: bool,
+    /// UIA_ToggleToggleStatePropertyId (ToggleState_*), None when unsupported.
+    pub toggle_state: Option<i32>,
+    /// UIA_SelectionItemIsSelectedPropertyId.
+    pub is_selected: bool,
+    /// UIA_ExpandCollapseExpandCollapseStatePropertyId (ExpandCollapseState_*), None when unsupported.
+    pub expand_collapse_state: Option<i32>,
     /// UIA_IsPasswordPropertyId.
     pub is_password: bool,
     pub process_id: u32,
@@ -341,6 +388,10 @@ fn to_ax_with_chrome(
         id: non_empty(&e.automation_id),
         value: if e.is_password { None } else { e.value.clone() },
         enabled: e.is_enabled,
+        focused: !e.is_password && e.has_keyboard_focus,
+        selected: !e.is_password && e.is_selected,
+        checked: !e.is_password && is_checked(e.toggle_state),
+        expanded: !e.is_password && is_expanded(e.expand_collapse_state),
         secure: e.is_password,
         owner: start_time(e.process_id).map(|start_time| TargetBinding {
             pid: e.process_id,
@@ -979,5 +1030,145 @@ mod tests {
         let generous = now + Duration::from_secs(2);
         assert_eq!(walk_deadline_after_build(Some(generous), now), Some(generous));
         assert_eq!(walk_deadline_after_build(None, now), None);
+    }
+
+    #[test]
+    fn maps_uia_states_to_ax_node_and_query_matches() {
+        use freefall_client_core::protocol::AxQuery;
+        use freefall_client_core::query::run_query;
+
+        assert!(property::CACHED.contains(&property::HAS_KEYBOARD_FOCUS));
+        assert!(property::CACHED.contains(&property::TOGGLE_STATE));
+        assert!(property::CACHED.contains(&property::SELECTION_ITEM_IS_SELECTED));
+        assert!(property::CACHED.contains(&property::EXPAND_COLLAPSE_STATE));
+        assert!(!property::CACHED.contains(&30045));
+
+        assert!(!is_checked(None));
+        assert!(!is_checked(Some(toggle_state::OFF)));
+        assert!(is_checked(Some(toggle_state::ON)));
+        assert!(!is_checked(Some(toggle_state::INDETERMINATE)));
+
+        assert!(!is_expanded(None));
+        assert!(!is_expanded(Some(expand_collapse_state::COLLAPSED)));
+        assert!(is_expanded(Some(expand_collapse_state::EXPANDED)));
+        assert!(is_expanded(Some(expand_collapse_state::PARTIALLY_EXPANDED)));
+        assert!(!is_expanded(Some(expand_collapse_state::LEAF_NODE)));
+
+        let me = TargetBinding {
+            pid: 10,
+            start_time: 99,
+        };
+        let start = |pid: u32| (pid == 10).then_some(99);
+        let el = |control_type, name: &str, y: i64| UiaElement {
+            control_type,
+            name: name.into(),
+            is_enabled: true,
+            process_id: 10,
+            rect: [10, y, 160, 24],
+            ..Default::default()
+        };
+
+        let mut cb_checked = el(control::CHECK_BOX, "Newsletter", 10);
+        cb_checked.toggle_state = Some(toggle_state::ON);
+        cb_checked.has_keyboard_focus = true;
+
+        let mut cb_unchecked = el(control::CHECK_BOX, "Terms", 40);
+        cb_unchecked.toggle_state = Some(toggle_state::OFF);
+
+        let mut cb_mixed = el(control::CHECK_BOX, "Mixed", 70);
+        cb_mixed.toggle_state = Some(toggle_state::INDETERMINATE);
+
+        let mut toggle_btn = el(control::BUTTON, "Bold", 100);
+        toggle_btn.toggle_state = Some(toggle_state::ON);
+
+        let mut radio_selected = el(control::RADIO_BUTTON, "Pro", 130);
+        radio_selected.is_selected = true;
+
+        let radio_unselected = el(control::RADIO_BUTTON, "Free", 160);
+
+        let mut combo_open = el(control::COMBO_BOX, "Country", 190);
+        combo_open.expand_collapse_state = Some(expand_collapse_state::EXPANDED);
+
+        let mut combo_partial = el(control::COMBO_BOX, "Region", 220);
+        combo_partial.expand_collapse_state = Some(expand_collapse_state::PARTIALLY_EXPANDED);
+
+        let mut combo_closed = el(control::COMBO_BOX, "Language", 250);
+        combo_closed.expand_collapse_state = Some(expand_collapse_state::COLLAPSED);
+
+        let mut combo_leaf = el(control::COMBO_BOX, "Leaf", 280);
+        combo_leaf.expand_collapse_state = Some(expand_collapse_state::LEAF_NODE);
+
+        let mut pw = el(control::EDIT, "Password", 310);
+        pw.is_password = true;
+        pw.has_keyboard_focus = true;
+        pw.toggle_state = Some(toggle_state::ON);
+        pw.is_selected = true;
+        pw.expand_collapse_state = Some(expand_collapse_state::EXPANDED);
+
+        let window = UiaElement {
+            control_type: control::WINDOW,
+            name: "Settings".into(),
+            is_enabled: true,
+            process_id: 10,
+            rect: [0, 0, 800, 600],
+            children: vec![
+                cb_checked,
+                cb_unchecked,
+                cb_mixed,
+                toggle_btn,
+                radio_selected,
+                radio_unselected,
+                combo_open,
+                combo_partial,
+                combo_closed,
+                combo_leaf,
+                pw,
+            ],
+            ..Default::default()
+        };
+
+        let ax_root = to_ax(&window, &start);
+        let ax_pw = ax_root.children.last().unwrap();
+        assert!(ax_pw.secure);
+        assert!(!ax_pw.focused && !ax_pw.selected && !ax_pw.checked && !ax_pw.expanded);
+
+        let q = AxQuery {
+            query_id: "q".into(),
+            app: None,
+            app_name: None,
+            roles: None,
+            text_contains: None,
+            text_contains_any: None,
+            outline: None,
+            within: None,
+            only_visible: Some(true),
+            only_interactive: Some(true),
+            max_depth: Some(12),
+            max_results: Some(40),
+            timeout_ms: Some(400),
+        };
+        let out = run_query(&[ax_root], me, [800, 600], &q, Instant::now() + Duration::from_secs(5));
+        let states_of = |name: &str| {
+            out.matches
+                .iter()
+                .find(|m| m.name.as_deref() == Some(name))
+                .unwrap_or_else(|| panic!("missing match {name:?} in {:?}", out.matches))
+                .states
+                .clone()
+        };
+        assert_eq!(states_of("Newsletter"), ["enabled", "visible", "focused", "checked"]);
+        assert_eq!(states_of("Terms"), ["enabled", "visible"]);
+        assert_eq!(states_of("Mixed"), ["enabled", "visible"]);
+        assert_eq!(states_of("Bold"), ["enabled", "visible", "checked"]);
+        assert_eq!(states_of("Pro"), ["enabled", "visible", "selected"]);
+        assert_eq!(states_of("Free"), ["enabled", "visible"]);
+        assert_eq!(states_of("Country"), ["enabled", "visible", "expanded"]);
+        assert_eq!(states_of("Region"), ["enabled", "visible", "expanded"]);
+        assert_eq!(states_of("Language"), ["enabled", "visible"]);
+        assert_eq!(states_of("Leaf"), ["enabled", "visible"]);
+        assert!(
+            out.matches.iter().all(|m| m.name.as_deref() != Some("Password")),
+            "password field is never listed"
+        );
     }
 }
